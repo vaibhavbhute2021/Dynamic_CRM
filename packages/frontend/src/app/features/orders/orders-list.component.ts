@@ -9,10 +9,10 @@ interface ProductRow {
   id: string;
   sku: string;
   name: string;
-  hsn_sac_code?: string;
-  tax_rate_bps: number;
-  default_unit_price_minor: string;
-  currency_code: string;
+  hsnSacCode?: string;
+  taxRateBps: number;
+  defaultUnitPriceMinor: number;
+  currencyCode: string;
   active: boolean;
 }
 
@@ -119,8 +119,8 @@ interface ProductRow {
               <span class="truncate font-medium text-slate-900">{{ p.name }}</span>
             </div>
             <div class="flex items-center gap-4 shrink-0 font-mono text-sm">
-              <span class="text-slate-600">{{ p.tax_rate_bps / 100 }}% GST</span>
-              <span class="text-slate-900">{{ p.currency_code }} {{ p.default_unit_price_minor }}</span>
+              <span class="text-slate-600">{{ p.taxRateBps / 100 }}% GST</span>
+              <span class="text-slate-900">{{ p.currencyCode }} {{ p.defaultUnitPriceMinor }}</span>
               <span
                 class="rounded-md px-2 py-0.5 text-xs font-sans font-medium"
                 [class]="p.active ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'"
