@@ -1,0 +1,21 @@
+{
+  "name": "dynamic-crm",
+  "version": "1.1.0",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22.0.0 <25.0.0",
+    "npm": ">=10.0.0"
+  },
+  "scripts": {
+    "build": "npm run build -w packages/shared-types && npm run build -w packages/backend && npm run build -w packages/frontend",
+    "build:backend": "npm run build -w packages/shared-types && npm run build -w packages/backend",
+    "build:frontend": "npm run build -w packages/shared-types && npm run build -w packages/frontend",
+    "typecheck": "npm run typecheck -w packages/shared-types && npm run typecheck -w packages/backend && npm run typecheck -w packages/frontend",
+    "migrate": "npm run migrate -w packages/backend",
+    "test": "npm run test -w packages/shared-types && npm run test -w packages/backend",
+    "test:isolation": "npm run test:isolation -w packages/backend"
+  }
+}

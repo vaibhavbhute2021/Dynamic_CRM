@@ -1,0 +1,29 @@
+# AWS Lightsail production image for @dynamic-crm/backend (Node.js 22 LTS)
+FROM node:22-alpine AS builder
+WORKDIR /app
+
+COPY package.json package-lock.json* tsconfig.base.json ./
+COPY packages/shared-types/package.json packages/shared-types/
+COPY packages/backend/package.json packages/backend/
+RUN npm ci --workspace=packages/shared-types --workspace=packages/backend --include-workspace-root
+
+COPY packages/shared-types packages/shared-types
+COPY packages/backend packages/backend
+RUN npm run build -w packages/shared-types && npm run build -w packages/backend
+
+FROM node:22-alpine AS runner
+WORKDIR /app
+ENV NODE_ENV=production
+
+COPY package.json package-lock.json* ./
+COPY packages/shared-types/package.json packages/shared-types/
+COPY packages/backend/package.json packages/backend/
+RUN npm ci --omit=dev --workspace=packages/shared-types --workspace=packages/backend --include-workspace-root
+
+COPY --from=builder /app/packages/shared-types/dist packages/shared-types/dist
+COPY --from=builder /app/packages/backend/dist packages/backend/dist
+COPY --from=builder /app/packages/backend/migrations packages/backend/migrations
+
+USER node
+EXPOSE 3000
+CMD ["node", "packages/backend/dist/main.js"]

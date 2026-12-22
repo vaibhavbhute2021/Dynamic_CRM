@@ -1,0 +1,74 @@
+import type { NextFunction, Request, Response } from "express";
+import type { Pool } from "pg";
+import { type RequestContext, runWithContext } from "../context/als.js";
+import { loadSession } from "../db/privileged.js";
+import { AppError } from "../errors/app-error.js";
+import type { JwtService } from "../modules/auth/jwt.js";
+import type { RbacService } from "../modules/rbac/rbac.service.js";
+
+export function createAuthenticateMiddleware(deps: {
+  pool: Pool;
+  jwt: JwtService;
+  rbac: RbacService;
+}) {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const authHeader = req.header("authorization");
+      if (!authHeader || !authHeader.startsWith("Bearer ")) {
+        next(new AppError(401, "UNAUTHENTICATED", "Missing bearer token"));
+        return;
+      }
+
+      const token = authHeader.slice("Bearer ".length).trim();
+      const claims = await deps.jwt.verifyAccessToken(token, "access");
+      const session = await loadSession(deps.pool, claims.sub);
+
+      if (!session) {
+        next(new AppError(401, "UNAUTHENTICATED", "Session not found"));
+        return;
+      }
+      if (session.tenant_status !== "active") {
+        next(new AppError(403, "TENANT_SUSPENDED", "Tenant is not active"));
+        return;
+      }
+      if (session.status !== "active") {
+        next(new AppError(401, "UNAUTHENTICATED", "User is not active"));
+        return;
+      }
+      if (session.token_version !== claims.ver || session.tenant_id !== claims.tid) {
+        next(new AppError(401, "UNAUTHENTICATED", "Token revoked"));
+        return;
+      }
+
+      const rolesRevision = Number(session.roles_revision);
+      const effectivePermissions = await deps.rbac.resolveUserEffectivePermissions(
+        session.tenant_id,
+        session.id,
+        session.role_ids,
+        rolesRevision,
+      );
+
+      const requestId =
+        typeof res.locals["requestId"] === "string" ? res.locals["requestId"] : "unknown";
+
+      const ctx: RequestContext = {
+        requestId,
+        tenantId: session.tenant_id,
+        userId: session.id,
+        roleIds: session.role_ids,
+        rolesRevision,
+        customerId: session.customer_id,
+        teamIds: session.team_ids,
+        effectivePermissions,
+        ingestNodeId: null,
+        supportGrantId: null,
+        ip: req.ip ?? "127.0.0.1",
+      };
+
+      res.locals["mfaAt"] = claims.mfaAt;
+      runWithContext(ctx, () => next());
+    } catch (err) {
+      next(err);
+    }
+  };
+}

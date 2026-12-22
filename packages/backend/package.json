@@ -1,0 +1,36 @@
+{
+  "name": "@dynamic-crm/backend",
+  "version": "1.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/main.js",
+    "dev": "node --watch --import tsx src/main.ts",
+    "migrate": "node --import tsx src/db/migrate.ts",
+    "seed:dev": "node --import tsx src/db/seed-dev.ts",
+    "test": "node --test dist/tests/unit/*.test.js",
+    "test:isolation": "node --test dist/tests/integration/*.test.js"
+  },
+  "dependencies": {
+    "@dynamic-crm/shared-types": "1.1.0",
+    "argon2": "0.41.1",
+    "cors": "2.8.5",
+    "express": "5.1.0",
+    "helmet": "8.1.0",
+    "jose": "5.9.6",
+    "pg": "8.13.3",
+    "pg-boss": "10.3.1",
+    "socket.io": "4.8.1",
+    "zod": "3.24.2"
+  },
+  "devDependencies": {
+    "@types/cors": "2.8.17",
+    "@types/express": "5.0.1",
+    "@types/node": "22.13.10",
+    "@types/pg": "8.11.11",
+    "tsx": "4.19.3",
+    "typescript": "5.7.3"
+  }
+}

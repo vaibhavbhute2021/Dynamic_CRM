@@ -1,12 +1,12 @@
-# Dynamic CRM — Database schema
+# Dynamic CRM — Database Schema (v1.1)
 
 | | |
 | --- | --- |
-| Status | Approved for Phase 2 implementation |
-| Version | 1.0 |
-| Date | 22 October 2026 (Asia/Calcutta) |
+| Status | Approved v1.1 Specification |
+| Version | 1.1 |
+| Date | 2026-12-02 (Asia/Calcutta) |
 | Audience | Engineering and AI implementation agents |
-| Governs | Tables, constraints, indexes, row-level security, and privileged functions |
+| Governs | Tables, constraints, indexes, row-level security, migration order, and privileged functions |
 
 Behavior is defined in [01_PRD.md](01_PRD.md). The process that uses this schema is defined in [02_ARCHITECTURE.md](02_ARCHITECTURE.md). Custom-attribute validation and JSONB query shapes are defined in [04_DYNAMIC_ENGINE.md](04_DYNAMIC_ENGINE.md).
 
@@ -19,13 +19,17 @@ The executable migrations are:
 | [sql/002_timescale.sql](sql/002_timescale.sql) | No surrounding transaction. | Hypertable, compression, retention, one-minute continuous aggregate. Production path. |
 | [sql/003_native_partition.sql](sql/003_native_partition.sql) | Replacement, not an addition. | Monthly declarative partitions when TimescaleDB cannot be installed. Do not combine with `002`. |
 
-Apply order for production:
+Apply order for production (**AWS Lightsail Managed PostgreSQL 17**):
 
 ```bash
 psql -d postgres -v ON_ERROR_STOP=1 -f docs/sql/000_roles.sql
 psql -d postgres -c "CREATE DATABASE dynamic_crm OWNER dynamic_crm_migrator;"
 psql -d dynamic_crm -v ON_ERROR_STOP=1 -f docs/sql/001_core.sql
-psql -d dynamic_crm -v ON_ERROR_STOP=1 -f docs/sql/002_timescale.sql
+# Note: On Lightsail Managed PostgreSQL (no TimescaleDB), replace telemetry_metrics
+# with 003_native_partition.sql BEFORE loading metric data, and omit 002_timescale.sql.
+# Then apply v1.1 phase migrations in order:
+# 004_phase1_rbac_auth.sql -> 005_phase2_crm_metadata.sql -> 006_phase3_orders_inventory.sql
+# -> 007_phase4_platform_billing.sql -> 008_phase5_automation_webhooks.sql -> 009_phase6_reporting.sql
 ```
 
 The database name is `dynamic_crm`. `001_core.sql` grants `CONNECT` on that name.
@@ -252,15 +256,23 @@ These functions are `SECURITY DEFINER`, owned by `dynamic_crm_migrator`, with `s
 
 | Function | Granted to runtime | Effect |
 | --- | --- | --- |
-| `lookup_user_by_email(citext)` | yes | One user row for login, including the password hash |
-| `load_session(uuid)` | yes | Role, status, token version, tenant, customer |
+| `lookup_user_by_email(citext)` | yes | One user row for login, including password hash, lockout state, MFA flags, and tenant status |
+| `load_session(uuid)` | yes | User status, `token_version`, `roles_revision`, `role_ids`, `team_ids`, tenant status, `customer_id` |
+| `lookup_refresh_token(text)` | yes | Resolves refresh token row by SHA-256 hash before `withTenant` rotation |
+| `lookup_auth_token(text, auth_token_purpose)` | yes | Resolves reset/verify/invite token row by SHA-256 hash before `withTenant` consumption |
+| `lookup_active_tenant_by_slug(citext)` | yes | Resolves active tenant id from slug for public web-to-lead |
+| `is_email_suppressed(citext)` | yes | Checks global bounce/complaint suppression before sending email |
+| `lookup_api_key(text)` | yes | Resolves active public/personal API key by SHA-256 hash (`api_keys`) |
 | `lookup_ingest_credential(text)` | yes | Live credential by SHA-256. Revoked tokens return no row |
-| `claim_due_probes(integer)` | yes | `SKIP LOCKED` claim of due HTTP, TCP, SSL, and ping nodes. Moves `next_check_at` forward |
-| `claim_stale_heartbeats(integer)` | yes | Claim of stale heartbeat and resource nodes. Sets `stale_claimed_until` |
-| `list_active_tenant_ids()` | yes | Ids of tenants in `active` status, for the SLA and escalation scanners |
+| `claim_due_probes(integer)` | yes | `SKIP LOCKED` claim of due pull nodes for `active` tenants with `monitoring` module enabled |
+| `claim_stale_heartbeats(integer)` | yes | Claim of stale push nodes for `active` tenants with `monitoring` module enabled |
+| `list_active_tenant_ids()` | yes | Ids of tenants in `active` status (optionally filtered by module key) |
 | `purge_ingest_receipts(interval)` | yes | Deletes old idempotency keys. Returns a count |
-| `provision_tenant(...)` | **no** | Creates a tenant, defaults, and the first admin. Ops and the migrator role only |
-| `read_metric_buckets(...)` | yes, created by `002` | Reads `telemetry_1m` only when `app.tenant_id` matches the argument |
+| `purge_rate_limit_buckets()` | yes | Cleans expired rows from `rate_limit_buckets` |
+| `lookup_platform_admin(citext)` | yes | Resolves platform operator login row (`platform_admins`) |
+| `verify_support_access_grant(uuid, uuid)` | yes | Verifies active non-expired, non-revoked `support_access_grants` row |
+| `provision_tenant(...)` | **no** | Creates a tenant, defaults, RBAC starter roles, module flags, and Owner user. Migrator/ops or controlled signup service wrapper only |
+| `read_metric_buckets(...)` | yes (if `002` applied) | Reads `telemetry_1m` only when `app.tenant_id` matches the argument |
 
 `EXECUTE` on existing public functions is granted to runtime, then revoked for `provision_tenant`. `EXECUTE` is revoked from `PUBLIC` on every public function. Future functions do not inherit a grant to runtime; a new migration that adds a function writes its own `GRANT` and, if it is `SECURITY DEFINER`, adds a row to this table in the same change.
 
@@ -268,20 +280,11 @@ Trigger functions are not security definer. They run as the current user, so RLS
 
 ## 8. Time-series physical design
 
-Production runs `002_timescale.sql` after the core schema:
+**Primary Production Path (AWS Lightsail Managed PostgreSQL 17):**
+AWS Lightsail Managed PostgreSQL does not package TimescaleDB. Production uses `003_native_partition.sql` (monthly declarative partitioning on `recorded_at`), replacing the unpartitioned `telemetry_metrics` table from `001_core.sql` before data is loaded. A `pg-boss` monthly job invokes `ensure_telemetry_month` on the 1st of each month, and metric bucket reads use the `date_trunc('minute', recorded_at)` aggregate query on `telemetry_metrics` (protected by RLS).
 
-- `telemetry_metrics` becomes a hypertable chunked by one day on `recorded_at`.
-- Chunks older than 7 days are compressed, segmented by `(tenant_id, node_id, metric_name)`, ordered by `recorded_at DESC`.
-- Chunks older than 400 days are dropped.
-- `telemetry_1m` is a continuous aggregate of `avg`, `min`, `max`, and `count` per minute, tenant, node, and metric. A policy refreshes from two hours ago up to one minute ago, every minute.
-
-Continuous aggregates cannot carry row-level security. The runtime role is revoked from `telemetry_1m` and reads it through `read_metric_buckets`, which raises unless `app.tenant_id` equals the requested tenant. Call it inside `withTenant`.
-
-The open minute is not in the aggregate yet. The repository unions buckets from `read_metric_buckets` with a `date_trunc('minute', recorded_at)` aggregate of `telemetry_metrics` for the last two minutes, then keeps the raw bucket when both exist. `telemetry_metrics` is protected by RLS.
-
-When `telemetry_1m` does not exist, the repository uses only the `date_trunc` query. Local development on stock PostgreSQL still draws charts.
-
-`003_native_partition.sql` is the substitute physical table when Timescale cannot be installed. It replaces the `telemetry_metrics` definition in `001` before data is loaded. `ensure_telemetry_month` creates the next monthly partition. A scheduled call on the first of each month is part of that deployment. Do not run `002` in that deployment.
+**Optional Self-Hosted TimescaleDB Path (`002_timescale.sql`):**
+When deploying on self-hosted PostgreSQL with TimescaleDB 2.17+, `002_timescale.sql` converts `telemetry_metrics` into a hypertable (1-day chunks, 7-day compression, 400-day retention, and `telemetry_1m` continuous aggregate queried via `read_metric_buckets`). Do not combine `002_timescale.sql` and `003_native_partition.sql`.
 
 ## 9. `provision_tenant`
 
@@ -2599,4 +2602,1127 @@ SELECT ensure_telemetry_month((date_trunc('month', now()) + INTERVAL '2 months')
 
 CREATE INDEX telemetry_metrics_node_metric_time_idx
   ON telemetry_metrics (tenant_id, node_id, metric_name, recorded_at DESC);
+```
+
+---
+
+## 11. v1.1 Phase Migrations (Executable DDL)
+
+Every tenant-owned table below has `tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE RESTRICT`, `ENABLE` + `FORCE ROW LEVEL SECURITY`, the `tenant_isolation` policy, `reject_tenant_id_change` trigger, `set_updated_at` (for mutable tables), and indexes leading with `tenant_id`.
+
+Migration order:
+1. `004_phase1_rbac_auth.sql` (RBAC, teams, auth tokens, MFA, rate limits, `pg-boss` schema, email suppression)
+2. `005_phase2_crm_metadata.sql` (dynamic engine v1.1, leads, activities, attachments, saved views, search)
+3. `006_phase3_orders_inventory.sql` (products, price books, quotes, invoices, payments, GST, warehouses, stock ledger, POs)
+4. `007_phase4_platform_billing.sql` (plans, modules, subscriptions, billing webhooks, super-admin, support grants, export/delete)
+5. `008_phase5_automation_webhooks.sql` (workflows, approvals, outbound webhooks, public API keys, notifications)
+6. `009_phase6_reporting.sql` (custom report definitions & schedules)
+
+### 11.1 `004_phase1_rbac_auth.sql` (Phase 1)
+
+| Table | Purpose | FR IDs |
+| --- | --- | --- |
+| `roles` | Tenant-customizable roles (`Owner`, `Admin`, custom), `revision` for cache invalidation | `FR-RBAC-01`, `FR-RBAC-05` |
+| `role_permissions` | `{resource}.{action}` permission grants + scope (`none`, `own`, `team`, `all`, `linked_customer`) | `FR-RBAC-02` |
+| `field_permissions` | Per-role, per-entity field access (`hidden`, `read`, `write`) | `FR-RBAC-03` |
+| `user_roles` | Many-to-many user ↔ role assignments | `FR-RBAC-01`, `FR-RBAC-02` |
+| `teams`, `team_members` | Operational teams feeding `team` permission scope | `FR-RBAC-02`, `FR-CRM-08` |
+| `auth_tokens` | Single-use SHA-256 hashed tokens (`email_verify`, `password_reset`, `invite`) | `FR-AUTH-03` |
+| `mfa_recovery_codes` | Single-use SHA-256 hashed TOTP recovery codes | `FR-AUTH-04` |
+| `email_suppressions` | Bounce/complaint suppression list | `FR-NOTIF-01` |
+| `rate_limit_buckets` | Shared Postgres rate-limit store across API replicas | `NFR-06` |
+
+```sql
+BEGIN;
+
+CREATE TYPE rbac_scope AS ENUM ('none', 'own', 'team', 'all', 'linked_customer');
+CREATE TYPE field_access AS ENUM ('hidden', 'read', 'write');
+CREATE TYPE auth_token_purpose AS ENUM ('email_verify', 'password_reset', 'invite');
+
+-- Tenant extensions on tenants & users
+ALTER TABLE tenants
+  ADD COLUMN IF NOT EXISTS mfa_required boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS gstin text,
+  ADD COLUMN IF NOT EXISTS state_code char(2),
+  ADD COLUMN IF NOT EXISTS allow_negative_stock boolean NOT NULL DEFAULT false;
+
+ALTER TABLE users
+  ALTER COLUMN role DROP NOT NULL,
+  ADD COLUMN IF NOT EXISTS email_verified_at timestamptz,
+  ADD COLUMN IF NOT EXISTS mfa_enabled boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS mfa_secret_encrypted text,
+  ADD COLUMN IF NOT EXISTS failed_login_count integer NOT NULL DEFAULT 0 CHECK (failed_login_count >= 0),
+  ADD COLUMN IF NOT EXISTS locked_until timestamptz,
+  ADD COLUMN IF NOT EXISTS locale text NOT NULL DEFAULT 'en-IN';
+
+-- Drop rigid single-role customer trigger; replaced by user_roles + linked_customer scope rules
+DROP TRIGGER IF EXISTS users_customer_scope ON users;
+
+CREATE TABLE roles (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  key text NOT NULL,
+  name text NOT NULL,
+  description text,
+  is_system boolean NOT NULL DEFAULT false,
+  is_owner boolean NOT NULL DEFAULT false,
+  revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT roles_key_chk CHECK (key ~ '^[a-z][a-z0-9_]{0,49}$'),
+  CONSTRAINT roles_name_chk CHECK (char_length(name) BETWEEN 1 AND 80),
+  CONSTRAINT roles_key_uniq UNIQUE (tenant_id, key)
+);
+
+CREATE UNIQUE INDEX roles_one_owner_uniq ON roles (tenant_id) WHERE is_owner;
+
+CREATE TABLE role_permissions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  role_id uuid NOT NULL REFERENCES roles (id) ON DELETE CASCADE,
+  permission_key text NOT NULL,
+  scope rbac_scope NOT NULL DEFAULT 'none',
+  require_recent_mfa boolean NOT NULL DEFAULT false,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT role_permissions_key_chk CHECK (permission_key ~ '^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$'),
+  CONSTRAINT role_permissions_uniq UNIQUE (tenant_id, role_id, permission_key)
+);
+
+CREATE TABLE field_permissions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  role_id uuid NOT NULL REFERENCES roles (id) ON DELETE CASCADE,
+  entity_key text NOT NULL,
+  field_key text NOT NULL,
+  access field_access NOT NULL DEFAULT 'read',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT field_permissions_uniq UNIQUE (tenant_id, role_id, entity_key, field_key)
+);
+
+CREATE TABLE user_roles (
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  role_id uuid NOT NULL REFERENCES roles (id) ON DELETE RESTRICT,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, user_id, role_id)
+);
+
+CREATE TABLE teams (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  name text NOT NULL,
+  description text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT teams_name_uniq UNIQUE (tenant_id, name)
+);
+
+CREATE TABLE team_members (
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  team_id uuid NOT NULL REFERENCES teams (id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, team_id, user_id)
+);
+
+-- Update dashboard_layouts to support role_id (nullable role enum kept only during transition)
+ALTER TABLE dashboard_layouts
+  ADD COLUMN IF NOT EXISTS role_id uuid REFERENCES roles (id) ON DELETE CASCADE;
+
+ALTER TABLE dashboard_layouts DROP CONSTRAINT IF EXISTS dashboard_layouts_owner_chk;
+ALTER TABLE dashboard_layouts ADD CONSTRAINT dashboard_layouts_owner_v11_chk CHECK (
+  (user_id IS NOT NULL AND role_id IS NULL AND role IS NULL)
+  OR (user_id IS NULL AND (role_id IS NOT NULL OR role IS NOT NULL))
+);
+
+CREATE UNIQUE INDEX dashboard_layouts_role_id_uniq
+  ON dashboard_layouts (tenant_id, role_id)
+  WHERE role_id IS NOT NULL AND user_id IS NULL;
+
+CREATE TABLE auth_tokens (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  purpose auth_token_purpose NOT NULL,
+  token_hash text NOT NULL UNIQUE,
+  expires_at timestamptz NOT NULL,
+  consumed_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE mfa_recovery_codes (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  code_hash text NOT NULL,
+  used_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE email_suppressions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  email citext NOT NULL UNIQUE,
+  reason text NOT NULL CHECK (reason IN ('hard_bounce', 'complaint', 'manual')),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE rate_limit_buckets (
+  bucket_key text PRIMARY KEY,
+  window_start timestamptz NOT NULL,
+  hit_count integer NOT NULL CHECK (hit_count >= 0),
+  expires_at timestamptz NOT NULL
+);
+
+-- Indexes leading with tenant_id
+CREATE INDEX roles_tenant_idx ON roles (tenant_id);
+CREATE INDEX role_permissions_tenant_role_idx ON role_permissions (tenant_id, role_id);
+CREATE INDEX field_permissions_tenant_role_entity_idx ON field_permissions (tenant_id, role_id, entity_key);
+CREATE INDEX user_roles_tenant_user_idx ON user_roles (tenant_id, user_id);
+CREATE INDEX user_roles_tenant_role_idx ON user_roles (tenant_id, role_id);
+CREATE INDEX teams_tenant_idx ON teams (tenant_id);
+CREATE INDEX team_members_tenant_user_idx ON team_members (tenant_id, user_id);
+CREATE INDEX auth_tokens_tenant_user_idx ON auth_tokens (tenant_id, user_id, purpose);
+CREATE INDEX mfa_recovery_codes_tenant_user_idx ON mfa_recovery_codes (tenant_id, user_id) WHERE used_at IS NULL;
+CREATE INDEX rate_limit_buckets_expires_idx ON rate_limit_buckets (expires_at);
+
+-- Last-owner protection & RBAC revision bump triggers
+CREATE OR REPLACE FUNCTION prevent_last_owner_removal() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  v_is_owner boolean;
+  v_remaining integer;
+BEGIN
+  SELECT is_owner INTO v_is_owner FROM roles WHERE id = OLD.role_id;
+  IF coalesce(v_is_owner, false) THEN
+    SELECT count(*) INTO v_remaining
+    FROM user_roles AS ur
+    JOIN users AS u ON u.id = ur.user_id
+    WHERE ur.tenant_id = OLD.tenant_id
+      AND ur.role_id = OLD.role_id
+      AND ur.user_id <> OLD.user_id
+      AND u.status = 'active';
+    IF v_remaining = 0 THEN
+      RAISE EXCEPTION 'cannot remove the last active owner';
+    END IF;
+  END IF;
+  RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER user_roles_last_owner_guard
+  BEFORE DELETE ON user_roles
+  FOR EACH ROW EXECUTE FUNCTION prevent_last_owner_removal();
+
+CREATE OR REPLACE FUNCTION bump_role_revision() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  v_role uuid;
+BEGIN
+  v_role := COALESCE(NEW.role_id, OLD.role_id);
+  UPDATE roles SET revision = revision + 1 WHERE id = v_role;
+  RETURN COALESCE(NEW, OLD);
+END;
+$$;
+
+CREATE TRIGGER role_permissions_bump_rev
+  AFTER INSERT OR UPDATE OR DELETE ON role_permissions
+  FOR EACH ROW EXECUTE FUNCTION bump_role_revision();
+
+CREATE TRIGGER field_permissions_bump_rev
+  AFTER INSERT OR UPDATE OR DELETE ON field_permissions
+  FOR EACH ROW EXECUTE FUNCTION bump_role_revision();
+
+-- Apply updated_at, reject_tenant_id_change, and FORCE RLS across new tenant tables
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['roles', 'role_permissions', 'field_permissions', 'teams']
+  LOOP
+    EXECUTE format('CREATE TRIGGER %I BEFORE UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION set_updated_at()', t || '_set_updated_at', t);
+  END LOOP;
+  FOREACH t IN ARRAY ARRAY['roles', 'role_permissions', 'field_permissions', 'user_roles', 'teams', 'team_members', 'auth_tokens', 'mfa_recovery_codes']
+  LOOP
+    EXECUTE format('CREATE TRIGGER %I BEFORE UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION reject_tenant_id_change()', t || '_reject_tenant_change', t);
+    EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+    EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
+    EXECUTE format('CREATE POLICY tenant_isolation ON %I USING (current_setting(''app.tenant_id'', true) IS NOT NULL AND tenant_id = current_setting(''app.tenant_id'', true)::uuid) WITH CHECK (current_setting(''app.tenant_id'', true) IS NOT NULL AND tenant_id = current_setting(''app.tenant_id'', true)::uuid)', t);
+  END LOOP;
+END $$;
+
+INSERT INTO schema_migrations (filename) VALUES ('004_phase1_rbac_auth.sql');
+COMMIT;
+```
+
+### 11.2 `005_phase2_crm_metadata.sql` (Phase 2)
+
+| Table | Purpose | FR IDs |
+| --- | --- | --- |
+| `custom_field_definitions` (alter) | Add `is_filterable` (max 20/entity trigger), `formula_spec`, `lookup_target`, `conditional_rules` | `FR-DYN-06`..`09` |
+| `entity_record_links` | Many-to-many generic record links | `FR-DYN-07` |
+| `saved_views` | Named filters, sort, and column configurations | `FR-SRCH-01` |
+| `crm_leads` | Leads + conversion links (`converted_customer_id`, etc.) | `FR-CRM-04` |
+| `crm_activities` | Unified notes, tasks, reminders, call/meeting logs (`timeline`) | `FR-CRM-05` |
+| `attachments` | S3-compatible file metadata + scan status | `FR-CRM-06` |
+| `import_jobs`, `export_jobs` | Async CSV import/export job tracking | `FR-IMP-01`, `FR-IMP-02` |
+
+```sql
+BEGIN;
+
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+ALTER TABLE custom_field_definitions
+  ADD COLUMN IF NOT EXISTS is_filterable boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS formula_spec jsonb,
+  ADD COLUMN IF NOT EXISTS lookup_target text,
+  ADD COLUMN IF NOT EXISTS conditional_rules jsonb NOT NULL DEFAULT '[]'::jsonb;
+
+CREATE OR REPLACE FUNCTION enforce_filterable_field_cap() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE cnt integer;
+BEGIN
+  IF NEW.archived_at IS NOT NULL OR NOT NEW.is_filterable THEN
+    RETURN NEW;
+  END IF;
+  SELECT count(*) INTO cnt FROM custom_field_definitions
+  WHERE tenant_id = NEW.tenant_id
+    AND target_entity = NEW.target_entity
+    AND custom_entity_id IS NOT DISTINCT FROM NEW.custom_entity_id
+    AND archived_at IS NULL AND is_filterable = true AND id <> NEW.id;
+  IF cnt >= 20 THEN
+    RAISE EXCEPTION 'filterable custom field cap (20) exceeded';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER custom_field_definitions_filter_cap
+  BEFORE INSERT OR UPDATE ON custom_field_definitions
+  FOR EACH ROW EXECUTE FUNCTION enforce_filterable_field_cap();
+
+-- Expand crm_customers for India GST & search
+ALTER TABLE crm_customers
+  ADD COLUMN IF NOT EXISTS gstin text,
+  ADD COLUMN IF NOT EXISTS state_code char(2);
+
+CREATE TABLE entity_record_links (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  relation_key text NOT NULL,
+  source_entity text NOT NULL,
+  source_id uuid NOT NULL,
+  target_entity text NOT NULL,
+  target_id uuid NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT entity_record_links_uniq UNIQUE (tenant_id, relation_key, source_id, target_id)
+);
+
+CREATE TABLE saved_views (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  entity_key text NOT NULL,
+  owner_user_id uuid REFERENCES users (id) ON DELETE CASCADE,
+  name text NOT NULL,
+  visibility text NOT NULL CHECK (visibility IN ('personal', 'tenant')),
+  filters jsonb NOT NULL DEFAULT '[]'::jsonb,
+  sort jsonb NOT NULL DEFAULT '{}'::jsonb,
+  columns jsonb NOT NULL DEFAULT '[]'::jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE crm_leads (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  owner_user_id uuid REFERENCES users (id) ON DELETE SET NULL,
+  team_id uuid REFERENCES teams (id) ON DELETE SET NULL,
+  full_name text NOT NULL,
+  company_name text,
+  email citext,
+  phone text,
+  source text NOT NULL DEFAULT 'manual',
+  status_key text NOT NULL DEFAULT 'new',
+  converted_at timestamptz,
+  converted_customer_id uuid REFERENCES crm_customers (id) ON DELETE SET NULL,
+  converted_contact_id uuid REFERENCES crm_contacts (id) ON DELETE SET NULL,
+  converted_opportunity_id uuid REFERENCES crm_opportunities (id) ON DELETE SET NULL,
+  custom_attributes jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_by uuid REFERENCES users (id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  deleted_at timestamptz,
+  CONSTRAINT crm_leads_custom_attr_obj CHECK (jsonb_typeof(custom_attributes) = 'object'),
+  CONSTRAINT crm_leads_custom_attr_size CHECK (octet_length(custom_attributes::text) <= 16384)
+);
+
+CREATE TABLE crm_activities (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  entity_type text NOT NULL,
+  entity_id uuid NOT NULL,
+  customer_id uuid REFERENCES crm_customers (id) ON DELETE CASCADE,
+  owner_user_id uuid REFERENCES users (id) ON DELETE SET NULL,
+  kind text NOT NULL CHECK (kind IN ('note', 'task', 'reminder', 'call', 'meeting')),
+  subject text NOT NULL,
+  body text NOT NULL DEFAULT '',
+  due_at timestamptz,
+  completed_at timestamptz,
+  custom_attributes jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_by uuid REFERENCES users (id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  deleted_at timestamptz
+);
+
+CREATE TABLE attachments (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  entity_type text NOT NULL,
+  entity_id uuid NOT NULL,
+  customer_id uuid REFERENCES crm_customers (id) ON DELETE CASCADE,
+  object_key text NOT NULL UNIQUE,
+  file_name text NOT NULL,
+  mime_type text NOT NULL,
+  size_bytes bigint NOT NULL CHECK (size_bytes > 0 AND size_bytes <= 26214400),
+  scan_status text NOT NULL DEFAULT 'pending' CHECK (scan_status IN ('pending', 'clean', 'blocked')),
+  uploaded_by uuid REFERENCES users (id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE import_jobs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  entity_key text NOT NULL,
+  created_by uuid REFERENCES users (id) ON DELETE SET NULL,
+  status text NOT NULL CHECK (status IN ('queued', 'dry_run_ready', 'running', 'completed', 'failed')),
+  dry_run boolean NOT NULL DEFAULT true,
+  total_rows integer NOT NULL DEFAULT 0,
+  succeeded_rows integer NOT NULL DEFAULT 0,
+  failed_rows integer NOT NULL DEFAULT 0,
+  source_object_key text NOT NULL,
+  error_report_key text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE export_jobs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  entity_key text NOT NULL,
+  created_by uuid REFERENCES users (id) ON DELETE SET NULL,
+  format text NOT NULL CHECK (format IN ('csv', 'json')),
+  status text NOT NULL CHECK (status IN ('queued', 'running', 'completed', 'failed')),
+  row_count integer NOT NULL DEFAULT 0,
+  output_object_key text,
+  expires_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Indexes leading with tenant_id + FTS/trigram search
+CREATE INDEX entity_record_links_src_idx ON entity_record_links (tenant_id, source_entity, source_id);
+CREATE INDEX entity_record_links_tgt_idx ON entity_record_links (tenant_id, target_entity, target_id);
+CREATE INDEX saved_views_tenant_entity_idx ON saved_views (tenant_id, entity_key);
+CREATE INDEX crm_leads_tenant_status_idx ON crm_leads (tenant_id, status_key) WHERE deleted_at IS NULL;
+CREATE INDEX crm_leads_gin_idx ON crm_leads USING GIN (custom_attributes jsonb_ops);
+CREATE INDEX crm_customers_name_trgm_idx ON crm_customers USING GIN (name gin_trgm_ops);
+CREATE INDEX crm_activities_entity_idx ON crm_activities (tenant_id, entity_type, entity_id, created_at DESC) WHERE deleted_at IS NULL;
+CREATE INDEX attachments_entity_idx ON attachments (tenant_id, entity_type, entity_id);
+CREATE INDEX import_jobs_tenant_idx ON import_jobs (tenant_id, created_at DESC);
+CREATE INDEX export_jobs_tenant_idx ON export_jobs (tenant_id, created_at DESC);
+
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['saved_views', 'crm_leads', 'crm_activities', 'import_jobs', 'export_jobs']
+  LOOP
+    EXECUTE format('CREATE TRIGGER %I BEFORE UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION set_updated_at()', t || '_set_updated_at', t);
+  END LOOP;
+  FOREACH t IN ARRAY ARRAY['entity_record_links', 'saved_views', 'crm_leads', 'crm_activities', 'attachments', 'import_jobs', 'export_jobs']
+  LOOP
+    EXECUTE format('CREATE TRIGGER %I BEFORE UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION reject_tenant_id_change()', t || '_reject_tenant_change', t);
+    EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+    EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
+    EXECUTE format('CREATE POLICY tenant_isolation ON %I USING (current_setting(''app.tenant_id'', true) IS NOT NULL AND tenant_id = current_setting(''app.tenant_id'', true)::uuid) WITH CHECK (current_setting(''app.tenant_id'', true) IS NOT NULL AND tenant_id = current_setting(''app.tenant_id'', true)::uuid)', t);
+  END LOOP;
+END $$;
+
+INSERT INTO schema_migrations (filename) VALUES ('005_phase2_crm_metadata.sql');
+COMMIT;
+```
+
+### 11.3 `006_phase3_orders_inventory.sql` (Phase 3)
+
+| Table | Purpose | FR IDs |
+| --- | --- | --- |
+| `products`, `price_books`, `price_book_entries` | SKU, HSN/SAC, tax rate bps, UOM, pricing | `FR-ORD-01`, `FR-INV-01` |
+| `crm_quotes`, `crm_quote_lines` | Quotations with GST & discount snapshot | `FR-ORD-02`, `FR-ORD-04` |
+| `crm_invoices`, `crm_invoice_lines`, `invoice_payments` | GST invoices & manual payment ledger | `FR-ORD-04`..`06` |
+| `warehouses`, `warehouse_locations`, `suppliers` | Inventory locations & vendors | `FR-INV-01` |
+| `stock_levels`, `stock_movements` | Derived level (`SELECT ... FOR UPDATE`) + append-only ledger | `FR-INV-02`, `FR-INV-03`, `FR-INV-07` |
+| `purchase_orders`, `purchase_order_lines`, `goods_receipts`, `goods_receipt_lines` | Inbound procurement & weighted-avg cost | `FR-INV-04` |
+| `stock_transfers`, `stock_adjustments`, `stock_counts`, `reorder_rules` | Transfers, counts & low-stock rules | `FR-INV-05`, `FR-INV-06` |
+
+```sql
+BEGIN;
+
+CREATE TABLE products (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  sku text NOT NULL,
+  name text NOT NULL,
+  description text,
+  kind order_line_kind NOT NULL DEFAULT 'service',
+  hsn_sac_code text,
+  tax_rate_bps integer NOT NULL DEFAULT 1800 CHECK (tax_rate_bps BETWEEN 0 AND 10000),
+  unit_of_measure text NOT NULL DEFAULT 'unit',
+  track_inventory boolean NOT NULL DEFAULT false,
+  tracking_mode text NOT NULL DEFAULT 'none' CHECK (tracking_mode IN ('none', 'batch', 'serial')),
+  default_unit_price_minor bigint NOT NULL DEFAULT 0 CHECK (default_unit_price_minor >= 0),
+  currency_code char(3) NOT NULL DEFAULT 'INR',
+  avg_cost_minor bigint NOT NULL DEFAULT 0 CHECK (avg_cost_minor >= 0),
+  active boolean NOT NULL DEFAULT true,
+  custom_attributes jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  deleted_at timestamptz
+);
+
+CREATE UNIQUE INDEX products_sku_uniq ON products (tenant_id, sku) WHERE deleted_at IS NULL;
+
+CREATE TABLE price_books (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  name text NOT NULL,
+  currency_code char(3) NOT NULL,
+  is_default boolean NOT NULL DEFAULT false,
+  active boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE price_book_entries (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  price_book_id uuid NOT NULL REFERENCES price_books (id) ON DELETE CASCADE,
+  product_id uuid NOT NULL REFERENCES products (id) ON DELETE CASCADE,
+  unit_price_minor bigint NOT NULL CHECK (unit_price_minor >= 0),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT price_book_entries_uniq UNIQUE (tenant_id, price_book_id, product_id)
+);
+
+CREATE TABLE crm_quotes (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  customer_id uuid NOT NULL REFERENCES crm_customers (id) ON DELETE RESTRICT,
+  opportunity_id uuid REFERENCES crm_opportunities (id) ON DELETE SET NULL,
+  quote_number text NOT NULL,
+  status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'sent', 'accepted', 'rejected', 'expired', 'converted')),
+  currency_code char(3) NOT NULL,
+  exchange_rate_micros bigint NOT NULL DEFAULT 1000000 CHECK (exchange_rate_micros > 0),
+  place_of_supply_state char(2),
+  discount_type text CHECK (discount_type IN ('none', 'percent_bps', 'fixed_minor')),
+  discount_value bigint NOT NULL DEFAULT 0 CHECK (discount_value >= 0),
+  subtotal_minor bigint NOT NULL DEFAULT 0,
+  tax_total_minor bigint NOT NULL DEFAULT 0,
+  grand_total_minor bigint NOT NULL DEFAULT 0,
+  valid_until date,
+  custom_attributes jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_by uuid REFERENCES users (id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  deleted_at timestamptz,
+  CONSTRAINT crm_quotes_number_uniq UNIQUE (tenant_id, quote_number)
+);
+
+CREATE TABLE crm_quote_lines (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  quote_id uuid NOT NULL REFERENCES crm_quotes (id) ON DELETE CASCADE,
+  product_id uuid REFERENCES products (id) ON DELETE SET NULL,
+  description text NOT NULL,
+  hsn_sac_code text,
+  quantity numeric(18, 4) NOT NULL CHECK (quantity > 0),
+  unit_price_minor bigint NOT NULL CHECK (unit_price_minor >= 0),
+  line_discount_minor bigint NOT NULL DEFAULT 0 CHECK (line_discount_minor >= 0),
+  tax_rate_bps integer NOT NULL DEFAULT 0 CHECK (tax_rate_bps BETWEEN 0 AND 10000),
+  cgst_minor bigint NOT NULL DEFAULT 0,
+  sgst_minor bigint NOT NULL DEFAULT 0,
+  igst_minor bigint NOT NULL DEFAULT 0,
+  line_total_minor bigint NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE crm_orders
+  ADD COLUMN IF NOT EXISTS quote_id uuid REFERENCES crm_quotes (id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS exchange_rate_micros bigint NOT NULL DEFAULT 1000000,
+  ADD COLUMN IF NOT EXISTS place_of_supply_state char(2),
+  ADD COLUMN IF NOT EXISTS discount_minor bigint NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS subtotal_minor bigint NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS tax_total_minor bigint NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS grand_total_minor bigint NOT NULL DEFAULT 0;
+
+ALTER TABLE crm_order_lines
+  ADD COLUMN IF NOT EXISTS product_id uuid REFERENCES products (id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS tax_rate_bps integer NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS line_discount_minor bigint NOT NULL DEFAULT 0;
+
+CREATE TABLE crm_invoices (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  customer_id uuid NOT NULL REFERENCES crm_customers (id) ON DELETE RESTRICT,
+  order_id uuid REFERENCES crm_orders (id) ON DELETE SET NULL,
+  invoice_number text NOT NULL,
+  status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'issued', 'partially_paid', 'paid', 'void')),
+  issue_date date NOT NULL DEFAULT CURRENT_DATE,
+  due_date date NOT NULL DEFAULT CURRENT_DATE,
+  currency_code char(3) NOT NULL,
+  exchange_rate_micros bigint NOT NULL DEFAULT 1000000 CHECK (exchange_rate_micros > 0),
+  seller_gstin text,
+  seller_state_code char(2),
+  buyer_gstin text,
+  place_of_supply_state char(2),
+  subtotal_minor bigint NOT NULL DEFAULT 0,
+  discount_total_minor bigint NOT NULL DEFAULT 0,
+  cgst_total_minor bigint NOT NULL DEFAULT 0,
+  sgst_total_minor bigint NOT NULL DEFAULT 0,
+  igst_total_minor bigint NOT NULL DEFAULT 0,
+  rounding_minor bigint NOT NULL DEFAULT 0,
+  grand_total_minor bigint NOT NULL DEFAULT 0,
+  amount_paid_minor bigint NOT NULL DEFAULT 0 CHECK (amount_paid_minor >= 0),
+  custom_attributes jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_by uuid REFERENCES users (id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT crm_invoices_num_uniq UNIQUE (tenant_id, invoice_number)
+);
+
+CREATE TABLE crm_invoice_lines (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  invoice_id uuid NOT NULL REFERENCES crm_invoices (id) ON DELETE CASCADE,
+  product_id uuid REFERENCES products (id) ON DELETE SET NULL,
+  description text NOT NULL,
+  hsn_sac_code text,
+  quantity numeric(18, 4) NOT NULL CHECK (quantity > 0),
+  unit_price_minor bigint NOT NULL CHECK (unit_price_minor >= 0),
+  taxable_value_minor bigint NOT NULL CHECK (taxable_value_minor >= 0),
+  tax_rate_bps integer NOT NULL CHECK (tax_rate_bps BETWEEN 0 AND 10000),
+  cgst_minor bigint NOT NULL DEFAULT 0,
+  sgst_minor bigint NOT NULL DEFAULT 0,
+  igst_minor bigint NOT NULL DEFAULT 0,
+  line_total_minor bigint NOT NULL DEFAULT 0,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE invoice_payments (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  invoice_id uuid NOT NULL REFERENCES crm_invoices (id) ON DELETE RESTRICT,
+  amount_minor bigint NOT NULL CHECK (amount_minor > 0),
+  method text NOT NULL CHECK (method IN ('bank_transfer', 'upi', 'cheque', 'cash', 'other')),
+  reference text,
+  paid_on date NOT NULL DEFAULT CURRENT_DATE,
+  recorded_by uuid REFERENCES users (id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Inventory tables
+CREATE TABLE warehouses (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  code text NOT NULL,
+  name text NOT NULL,
+  state_code char(2),
+  active boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT warehouses_code_uniq UNIQUE (tenant_id, code)
+);
+
+CREATE TABLE warehouse_locations (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  warehouse_id uuid NOT NULL REFERENCES warehouses (id) ON DELETE CASCADE,
+  code text NOT NULL,
+  name text NOT NULL,
+  active boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT warehouse_locations_code_uniq UNIQUE (tenant_id, warehouse_id, code)
+);
+
+CREATE TABLE suppliers (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  name text NOT NULL,
+  email citext,
+  phone text,
+  gstin text,
+  state_code char(2),
+  custom_attributes jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  deleted_at timestamptz
+);
+
+CREATE TABLE stock_levels (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  product_id uuid NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+  warehouse_id uuid NOT NULL REFERENCES warehouses (id) ON DELETE RESTRICT,
+  location_id uuid NOT NULL REFERENCES warehouse_locations (id) ON DELETE RESTRICT,
+  on_hand numeric(18, 4) NOT NULL DEFAULT 0,
+  reserved numeric(18, 4) NOT NULL DEFAULT 0 CHECK (reserved >= 0),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT stock_levels_uniq UNIQUE (tenant_id, product_id, location_id)
+);
+
+CREATE TABLE stock_movements (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  product_id uuid NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+  warehouse_id uuid NOT NULL REFERENCES warehouses (id) ON DELETE RESTRICT,
+  location_id uuid NOT NULL REFERENCES warehouse_locations (id) ON DELETE RESTRICT,
+  qty_delta numeric(18, 4) NOT NULL CHECK (qty_delta <> 0),
+  unit_cost_minor bigint NOT NULL DEFAULT 0 CHECK (unit_cost_minor >= 0),
+  reason text NOT NULL CHECK (reason IN ('goods_receipt', 'sales_issue', 'transfer_out', 'transfer_in', 'adjustment', 'stock_count', 'reversal')),
+  source_entity text NOT NULL,
+  source_id uuid NOT NULL,
+  batch_or_serial text,
+  actor_user_id uuid REFERENCES users (id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE purchase_orders (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  supplier_id uuid NOT NULL REFERENCES suppliers (id) ON DELETE RESTRICT,
+  warehouse_id uuid NOT NULL REFERENCES warehouses (id) ON DELETE RESTRICT,
+  po_number text NOT NULL,
+  status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'ordered', 'partially_received', 'received', 'cancelled')),
+  currency_code char(3) NOT NULL DEFAULT 'INR',
+  total_minor bigint NOT NULL DEFAULT 0,
+  created_by uuid REFERENCES users (id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT purchase_orders_num_uniq UNIQUE (tenant_id, po_number)
+);
+
+CREATE TABLE purchase_order_lines (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  purchase_order_id uuid NOT NULL REFERENCES purchase_orders (id) ON DELETE CASCADE,
+  product_id uuid NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+  qty_ordered numeric(18, 4) NOT NULL CHECK (qty_ordered > 0),
+  qty_received numeric(18, 4) NOT NULL DEFAULT 0 CHECK (qty_received >= 0),
+  unit_cost_minor bigint NOT NULL CHECK (unit_cost_minor >= 0)
+);
+
+CREATE TABLE goods_receipts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  purchase_order_id uuid NOT NULL REFERENCES purchase_orders (id) ON DELETE RESTRICT,
+  receipt_number text NOT NULL,
+  received_by uuid REFERENCES users (id) ON DELETE SET NULL,
+  received_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT goods_receipts_num_uniq UNIQUE (tenant_id, receipt_number)
+);
+
+CREATE TABLE goods_receipt_lines (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  goods_receipt_id uuid NOT NULL REFERENCES goods_receipts (id) ON DELETE CASCADE,
+  purchase_order_line_id uuid NOT NULL REFERENCES purchase_order_lines (id) ON DELETE RESTRICT,
+  location_id uuid NOT NULL REFERENCES warehouse_locations (id) ON DELETE RESTRICT,
+  qty_received numeric(18, 4) NOT NULL CHECK (qty_received > 0),
+  unit_cost_minor bigint NOT NULL CHECK (unit_cost_minor >= 0)
+);
+
+CREATE TABLE stock_reservations (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  order_line_id uuid NOT NULL REFERENCES crm_order_lines (id) ON DELETE RESTRICT,
+  product_id uuid NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+  location_id uuid NOT NULL REFERENCES warehouse_locations (id) ON DELETE RESTRICT,
+  qty_reserved numeric(18, 4) NOT NULL CHECK (qty_reserved > 0),
+  status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'fulfilled', 'released')),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE stock_transfers (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  product_id uuid NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+  from_location_id uuid NOT NULL REFERENCES warehouse_locations (id) ON DELETE RESTRICT,
+  to_location_id uuid NOT NULL REFERENCES warehouse_locations (id) ON DELETE RESTRICT,
+  qty numeric(18, 4) NOT NULL CHECK (qty > 0),
+  status text NOT NULL DEFAULT 'completed' CHECK (status IN ('draft', 'completed', 'cancelled')),
+  actor_user_id uuid REFERENCES users (id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE stock_adjustments (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  product_id uuid NOT NULL REFERENCES products (id) ON DELETE RESTRICT,
+  location_id uuid NOT NULL REFERENCES warehouse_locations (id) ON DELETE RESTRICT,
+  qty_delta numeric(18, 4) NOT NULL CHECK (qty_delta <> 0),
+  reason_note text NOT NULL,
+  actor_user_id uuid REFERENCES users (id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE stock_counts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  warehouse_id uuid NOT NULL REFERENCES warehouses (id) ON DELETE RESTRICT,
+  status text NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'posted', 'cancelled')),
+  created_by uuid REFERENCES users (id) ON DELETE SET NULL,
+  posted_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE reorder_rules (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  product_id uuid NOT NULL REFERENCES products (id) ON DELETE CASCADE,
+  warehouse_id uuid NOT NULL REFERENCES warehouses (id) ON DELETE CASCADE,
+  reorder_point numeric(18, 4) NOT NULL CHECK (reorder_point >= 0),
+  reorder_qty numeric(18, 4) NOT NULL CHECK (reorder_qty > 0),
+  active boolean NOT NULL DEFAULT true,
+  CONSTRAINT reorder_rules_uniq UNIQUE (tenant_id, product_id, warehouse_id)
+);
+
+-- Allow low_stock on alert_incidents (shared incident table)
+ALTER TYPE incident_source ADD VALUE IF NOT EXISTS 'low_stock';
+ALTER TABLE alert_incidents
+  ADD COLUMN IF NOT EXISTS product_id uuid REFERENCES products (id) ON DELETE RESTRICT,
+  ADD COLUMN IF NOT EXISTS warehouse_id uuid REFERENCES warehouses (id) ON DELETE RESTRICT;
+
+CREATE UNIQUE INDEX alert_incidents_open_low_stock
+  ON alert_incidents (tenant_id, product_id, warehouse_id)
+  WHERE status <> 'resolved' AND source = 'low_stock';
+
+-- Indexes leading with tenant_id
+CREATE INDEX products_tenant_idx ON products (tenant_id) WHERE deleted_at IS NULL;
+CREATE INDEX crm_quotes_tenant_cust_idx ON crm_quotes (tenant_id, customer_id) WHERE deleted_at IS NULL;
+CREATE INDEX crm_invoices_tenant_cust_idx ON crm_invoices (tenant_id, customer_id);
+CREATE INDEX stock_levels_tenant_prod_idx ON stock_levels (tenant_id, product_id);
+CREATE INDEX stock_movements_tenant_prod_idx ON stock_movements (tenant_id, product_id, created_at DESC);
+CREATE INDEX stock_reservations_tenant_line_idx ON stock_reservations (tenant_id, order_line_id) WHERE status = 'active';
+CREATE INDEX purchase_orders_tenant_idx ON purchase_orders (tenant_id, status);
+
+-- Append-only stock_movements for runtime role
+REVOKE UPDATE, DELETE ON stock_movements FROM dynamic_crm_runtime;
+
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['products', 'price_books', 'price_book_entries', 'crm_quotes', 'crm_invoices', 'warehouses', 'suppliers', 'stock_levels', 'purchase_orders', 'stock_reservations']
+  LOOP
+    EXECUTE format('CREATE TRIGGER %I BEFORE UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION set_updated_at()', t || '_set_updated_at', t);
+  END LOOP;
+  FOREACH t IN ARRAY ARRAY[
+    'products', 'price_books', 'price_book_entries', 'crm_quotes', 'crm_quote_lines',
+    'crm_invoices', 'crm_invoice_lines', 'invoice_payments', 'warehouses', 'warehouse_locations',
+    'suppliers', 'stock_levels', 'stock_movements', 'purchase_orders', 'purchase_order_lines',
+    'goods_receipts', 'goods_receipt_lines', 'stock_reservations', 'stock_transfers',
+    'stock_adjustments', 'stock_counts', 'reorder_rules'
+  ]
+  LOOP
+    EXECUTE format('CREATE TRIGGER %I BEFORE UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION reject_tenant_id_change()', t || '_reject_tenant_change', t);
+    EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+    EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
+    EXECUTE format('CREATE POLICY tenant_isolation ON %I USING (current_setting(''app.tenant_id'', true) IS NOT NULL AND tenant_id = current_setting(''app.tenant_id'', true)::uuid) WITH CHECK (current_setting(''app.tenant_id'', true) IS NOT NULL AND tenant_id = current_setting(''app.tenant_id'', true)::uuid)', t);
+  END LOOP;
+END $$;
+
+INSERT INTO schema_migrations (filename) VALUES ('006_phase3_orders_inventory.sql');
+COMMIT;
+```
+
+### 11.4 `007_phase4_platform_billing.sql` (Phase 4)
+
+| Table | Purpose | FR IDs |
+| --- | --- | --- |
+| `plans` | SaaS tiers, limits JSON, default modules | `FR-PLAT-04` |
+| `tenant_modules` | Per-tenant enabled/disabled modules (`monitoring`, `inventory`, etc.) | `FR-PLAT-04`, `FR-MON-01` |
+| `tenant_subscriptions`, `billing_webhook_events`, `platform_invoices` | Razorpay/Stripe subscriptions, idempotency, SaaS GST invoices | `FR-PLAT-05` |
+| `platform_admins` | Separate super-admin realm | `FR-PLAT-01` |
+| `support_access_grants` | Time-limited audited operator access | `FR-PLAT-02` |
+| `tenant_export_requests` | Tenant export & deletion lifecycle | `FR-PLAT-06` |
+
+```sql
+BEGIN;
+
+CREATE TABLE plans (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  key text NOT NULL UNIQUE,
+  name text NOT NULL,
+  price_per_user_minor bigint NOT NULL CHECK (price_per_user_minor >= 0),
+  currency_code char(3) NOT NULL DEFAULT 'INR',
+  limits jsonb NOT NULL,
+  included_modules text[] NOT NULL,
+  active boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE tenants
+  ADD COLUMN IF NOT EXISTS plan_id uuid REFERENCES plans (id),
+  ADD COLUMN IF NOT EXISTS trial_ends_at timestamptz,
+  ADD COLUMN IF NOT EXISTS subscription_status text NOT NULL DEFAULT 'trialing' CHECK (subscription_status IN ('trialing', 'active', 'past_due', 'suspended', 'cancelled')),
+  ADD COLUMN IF NOT EXISTS deletion_scheduled_at timestamptz;
+
+CREATE TABLE tenant_modules (
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  module_key text NOT NULL CHECK (module_key IN ('core', 'crm', 'orders_billing', 'inventory', 'service_desk', 'monitoring', 'automation_reporting')),
+  enabled boolean NOT NULL DEFAULT true,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant_id, module_key)
+);
+
+CREATE TABLE tenant_subscriptions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  plan_id uuid NOT NULL REFERENCES plans (id),
+  gateway text NOT NULL CHECK (gateway IN ('razorpay', 'stripe')),
+  gateway_customer_id text,
+  gateway_subscription_id text UNIQUE,
+  seat_count integer NOT NULL DEFAULT 1 CHECK (seat_count >= 1),
+  status text NOT NULL,
+  current_period_end timestamptz,
+  grace_until timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE billing_webhook_events (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  gateway text NOT NULL,
+  event_id text NOT NULL,
+  event_type text NOT NULL,
+  payload jsonb NOT NULL,
+  processed_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT billing_webhook_events_uniq UNIQUE (gateway, event_id)
+);
+
+CREATE TABLE platform_invoices (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  invoice_number text NOT NULL UNIQUE,
+  gateway_payment_id text,
+  currency_code char(3) NOT NULL DEFAULT 'INR',
+  subtotal_minor bigint NOT NULL,
+  cgst_minor bigint NOT NULL DEFAULT 0,
+  sgst_minor bigint NOT NULL DEFAULT 0,
+  igst_minor bigint NOT NULL DEFAULT 0,
+  total_minor bigint NOT NULL,
+  issued_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE platform_admins (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  email citext NOT NULL UNIQUE,
+  full_name text NOT NULL,
+  password_hash text NOT NULL,
+  mfa_secret_encrypted text NOT NULL,
+  active boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE support_access_grants (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  granted_by_user_id uuid NOT NULL REFERENCES users (id) ON DELETE RESTRICT,
+  platform_admin_id uuid REFERENCES platform_admins (id) ON DELETE SET NULL,
+  reason text NOT NULL,
+  expires_at timestamptz NOT NULL,
+  revoked_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE tenant_export_requests (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  requested_by_user_id uuid REFERENCES users (id) ON DELETE SET NULL,
+  kind text NOT NULL CHECK (kind IN ('export', 'delete')),
+  status text NOT NULL CHECK (status IN ('queued', 'running', 'ready', 'completed', 'failed')),
+  object_key text,
+  expires_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX tenant_modules_tenant_idx ON tenant_modules (tenant_id);
+CREATE INDEX support_access_grants_tenant_idx ON support_access_grants (tenant_id, expires_at DESC);
+
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['tenant_modules', 'tenant_subscriptions', 'platform_invoices', 'support_access_grants', 'tenant_export_requests']
+  LOOP
+    EXECUTE format('CREATE TRIGGER %I BEFORE UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION reject_tenant_id_change()', t || '_reject_tenant_change', t);
+    EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+    EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
+    EXECUTE format('CREATE POLICY tenant_isolation ON %I USING (current_setting(''app.tenant_id'', true) IS NOT NULL AND tenant_id = current_setting(''app.tenant_id'', true)::uuid) WITH CHECK (current_setting(''app.tenant_id'', true) IS NOT NULL AND tenant_id = current_setting(''app.tenant_id'', true)::uuid)', t);
+  END LOOP;
+END $$;
+
+INSERT INTO schema_migrations (filename) VALUES ('007_phase4_platform_billing.sql');
+COMMIT;
+```
+
+### 11.5 `008_phase5_automation_webhooks.sql` & `009_phase6_reporting.sql` (Phases 5–6)
+
+| Table | Purpose | FR IDs |
+| --- | --- | --- |
+| `workflow_rules`, `workflow_runs` | Declarative trigger/condition/action workflows & execution logs | `FR-AUTO-01`, `FR-AUTO-02` |
+| `webhook_endpoints`, `webhook_deliveries` | Outbound signed webhooks, SSRF guard, backoff deliveries & replay | `FR-WHK-01` |
+| `api_keys` | Public/personal API keys (SHA-256) with scopes & rate budgets | `FR-API-01`, `FR-AUTH-06` |
+| `notifications`, `notification_preferences` | In-app notification feed & per-user channel preferences | `FR-NOTIF-02` |
+| `report_definitions`, `report_schedules` | Custom report builder definitions & scheduled deliveries | `FR-RPT-01`, `FR-RPT-02` |
+
+```sql
+BEGIN;
+
+CREATE TABLE workflow_rules (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  name text NOT NULL,
+  entity_key text NOT NULL,
+  trigger_event text NOT NULL CHECK (trigger_event IN ('record.created', 'record.updated', 'status.changed', 'schedule')),
+  conditions jsonb NOT NULL DEFAULT '{}'::jsonb,
+  actions jsonb NOT NULL DEFAULT '[]'::jsonb,
+  enabled boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE workflow_runs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  rule_id uuid NOT NULL REFERENCES workflow_rules (id) ON DELETE CASCADE,
+  entity_id uuid NOT NULL,
+  depth integer NOT NULL DEFAULT 1 CHECK (depth BETWEEN 1 AND 3),
+  status text NOT NULL CHECK (status IN ('queued', 'succeeded', 'failed', 'halted_loop')),
+  error_message text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE webhook_endpoints (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  url text NOT NULL,
+  secret_encrypted text NOT NULL,
+  events text[] NOT NULL,
+  enabled boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE webhook_deliveries (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  endpoint_id uuid NOT NULL REFERENCES webhook_endpoints (id) ON DELETE CASCADE,
+  event_type text NOT NULL,
+  payload jsonb NOT NULL,
+  status text NOT NULL CHECK (status IN ('pending', 'delivered', 'failed', 'dead_letter')),
+  attempt_count integer NOT NULL DEFAULT 0,
+  last_http_status integer,
+  last_error text,
+  next_retry_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE api_keys (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  user_id uuid REFERENCES users (id) ON DELETE CASCADE,
+  name text NOT NULL,
+  key_hash text NOT NULL UNIQUE,
+  scopes text[] NOT NULL,
+  rate_limit_rpm integer NOT NULL DEFAULT 120 CHECK (rate_limit_rpm BETWEEN 10 AND 6000),
+  last_used_at timestamptz,
+  revoked_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE notifications (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  kind text NOT NULL,
+  title text NOT NULL,
+  body text NOT NULL,
+  link_path text,
+  read_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE notification_preferences (
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  event_kind text NOT NULL,
+  in_app boolean NOT NULL DEFAULT true,
+  email boolean NOT NULL DEFAULT true,
+  PRIMARY KEY (tenant_id, user_id, event_kind)
+);
+
+CREATE TABLE report_definitions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  owner_user_id uuid REFERENCES users (id) ON DELETE SET NULL,
+  name text NOT NULL,
+  entity_key text NOT NULL,
+  spec jsonb NOT NULL,
+  visibility text NOT NULL CHECK (visibility IN ('personal', 'tenant')),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE report_schedules (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id uuid NOT NULL REFERENCES tenants (id) ON DELETE RESTRICT,
+  report_id uuid NOT NULL REFERENCES report_definitions (id) ON DELETE CASCADE,
+  cron_expr text NOT NULL,
+  recipient_emails citext[] NOT NULL,
+  format text NOT NULL CHECK (format IN ('csv', 'pdf')),
+  enabled boolean NOT NULL DEFAULT true,
+  last_run_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX workflow_rules_tenant_idx ON workflow_rules (tenant_id, entity_key) WHERE enabled;
+CREATE INDEX workflow_runs_tenant_idx ON workflow_runs (tenant_id, created_at DESC);
+CREATE INDEX webhook_deliveries_tenant_idx ON webhook_deliveries (tenant_id, endpoint_id, created_at DESC);
+CREATE INDEX api_keys_tenant_idx ON api_keys (tenant_id) WHERE revoked_at IS NULL;
+CREATE INDEX notifications_tenant_user_idx ON notifications (tenant_id, user_id, created_at DESC);
+CREATE INDEX report_definitions_tenant_idx ON report_definitions (tenant_id);
+
+DO $$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['workflow_rules', 'webhook_endpoints', 'report_definitions', 'report_schedules']
+  LOOP
+    EXECUTE format('CREATE TRIGGER %I BEFORE UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION set_updated_at()', t || '_set_updated_at', t);
+  END LOOP;
+  FOREACH t IN ARRAY ARRAY[
+    'workflow_rules', 'workflow_runs', 'webhook_endpoints', 'webhook_deliveries',
+    'api_keys', 'notifications', 'notification_preferences', 'report_definitions', 'report_schedules'
+  ]
+  LOOP
+    EXECUTE format('CREATE TRIGGER %I BEFORE UPDATE ON %I FOR EACH ROW EXECUTE FUNCTION reject_tenant_id_change()', t || '_reject_tenant_change', t);
+    EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+    EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
+    EXECUTE format('CREATE POLICY tenant_isolation ON %I USING (current_setting(''app.tenant_id'', true) IS NOT NULL AND tenant_id = current_setting(''app.tenant_id'', true)::uuid) WITH CHECK (current_setting(''app.tenant_id'', true) IS NOT NULL AND tenant_id = current_setting(''app.tenant_id'', true)::uuid)', t);
+  END LOOP;
+END $$;
+
+INSERT INTO schema_migrations (filename) VALUES ('008_phase5_automation_webhooks.sql'), ('009_phase6_reporting.sql');
+COMMIT;
 ```
