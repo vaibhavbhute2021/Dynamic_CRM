@@ -40,6 +40,105 @@ export class OrdersBillingService {
     });
   }
 
+  async listQuotes(ctx: RequestContext) {
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const { rows } = await client.query(
+        `SELECT id, quote_number, customer_id, status, currency_code, grand_total_minor, created_at
+         FROM crm_quotes WHERE tenant_id = $1 AND deleted_at IS NULL
+         ORDER BY created_at DESC LIMIT 200`,
+        [ctx.tenantId],
+      );
+      return rows.map((r) =>
+        filterFields(ctx, "crm_quote", {
+          id: r.id,
+          quoteNumber: r.quote_number,
+          customerId: r.customer_id,
+          status: r.status,
+          currencyCode: r.currency_code,
+          grandTotalMinor: Number(r.grand_total_minor),
+        }),
+      );
+    });
+  }
+
+  async listOrders(ctx: RequestContext) {
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const scope = scopePredicate(ctx, "crm_order", "o", "orders.read", 2);
+      const { rows } = await client.query(
+        `SELECT o.id, o.customer_id, o.status_key, o.currency_code, o.grand_total_minor, o.created_at
+         FROM crm_orders AS o
+         WHERE o.tenant_id = $1 AND o.deleted_at IS NULL AND ${scope.sql}
+         ORDER BY o.created_at DESC LIMIT 200`,
+        [ctx.tenantId, ...scope.params],
+      );
+      return rows.map((r) =>
+        filterFields(ctx, "crm_order", {
+          id: r.id,
+          customerId: r.customer_id,
+          statusKey: r.status_key,
+          currencyCode: r.currency_code,
+          grandTotalMinor: Number(r.grand_total_minor),
+        }),
+      );
+    });
+  }
+
+  async listInvoices(ctx: RequestContext) {
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const { rows } = await client.query(
+        `SELECT id, invoice_number, status, currency_code, grand_total_minor, amount_paid_minor
+         FROM crm_invoices WHERE tenant_id = $1
+         ORDER BY created_at DESC LIMIT 200`,
+        [ctx.tenantId],
+      );
+      return rows.map((r) =>
+        filterFields(ctx, "crm_invoice", {
+          id: r.id,
+          invoiceNumber: r.invoice_number,
+          status: r.status,
+          currencyCode: r.currency_code,
+          grandTotalMinor: Number(r.grand_total_minor),
+          amountPaidMinor: Number(r.amount_paid_minor),
+        }),
+      );
+    });
+  }
+
+  async listPriceBooks(ctx: RequestContext) {
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const { rows } = await client.query(
+        `SELECT id, name, currency_code, is_default, active FROM price_books WHERE tenant_id = $1 ORDER BY name ASC`,
+        [ctx.tenantId],
+      );
+      return rows;
+    });
+  }
+
+  async createPriceBook(
+    ctx: RequestContext,
+    input: { name: string; currencyCode: string; isDefault?: boolean | undefined },
+  ) {
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const { rows } = await client.query<{ id: string }>(
+        `INSERT INTO price_books (tenant_id, name, currency_code, is_default)
+         VALUES ($1, $2, $3, $4) RETURNING id`,
+        [ctx.tenantId, input.name, input.currencyCode, input.isDefault ?? false],
+      );
+      await insertAuditLog(client, {
+        tenantId: ctx.tenantId,
+        actorUserId: ctx.userId,
+        action: "orders.price_book.create",
+        entityType: "price_book",
+        entityId: rows[0]!.id,
+        beforeState: null,
+        afterState: input,
+        ip: ctx.ip,
+        requestId: ctx.requestId,
+      });
+      return { id: rows[0]!.id, ...input };
+    });
+  }
+
   async createProduct(
     ctx: RequestContext,
     input: {
@@ -71,7 +170,7 @@ export class OrdersBillingService {
           input.hsnSacCode ?? null,
           input.taxRateBps,
           input.unitOfMeasure ?? "unit",
-          input.trackInventory ?? false,
+          input.trackInventory ?? input.kind === "hardware",
           input.defaultUnitPriceMinor,
           input.currencyCode ?? "INR",
         ],
@@ -327,7 +426,7 @@ export class OrdersBillingService {
         requestId: ctx.requestId,
       });
 
-      return { orderId };
+      return { id: orderId, orderId };
     });
   }
 
@@ -532,6 +631,7 @@ export class OrdersBillingService {
       return {
         invoiceId,
         status: nextStatus,
+        invoiceStatus: nextStatus,
         amountPaidMinor: Number(nextPaid),
         balanceDueMinor: Number(grandTotal - nextPaid),
       };
@@ -594,6 +694,185 @@ export class OrdersBillingService {
       ].join("\n");
 
       return Buffer.from(content, "utf8");
+    });
+  }
+
+  async updateProduct(
+    ctx: RequestContext,
+    id: string,
+    input: {
+      name?: string | undefined;
+      description?: string | null | undefined;
+      hsnSacCode?: string | null | undefined;
+      taxRateBps?: number | undefined;
+      defaultUnitPriceMinor?: number | undefined;
+      active?: boolean | undefined;
+      sku?: string | undefined;
+      kind?: string | undefined;
+      unitOfMeasure?: string | undefined;
+      trackInventory?: boolean | undefined;
+      currencyCode?: string | undefined;
+    },
+  ) {
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const existing = await client.query(
+        `SELECT id, name, description, hsn_sac_code, tax_rate_bps, default_unit_price_minor, active
+         FROM products WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL`,
+        [ctx.tenantId, id],
+      );
+      const row = existing.rows[0];
+      if (!row) throw new AppError(404, "NOT_FOUND", "Product not found");
+      const { rows } = await client.query(
+        `UPDATE products
+         SET name = $3, description = $4, hsn_sac_code = $5, tax_rate_bps = $6,
+             default_unit_price_minor = $7, active = $8
+         WHERE tenant_id = $1 AND id = $2
+         RETURNING id, sku, name, description, hsn_sac_code, tax_rate_bps, default_unit_price_minor, active`,
+        [
+          ctx.tenantId,
+          id,
+          input.name ?? row.name,
+          input.description === undefined ? row.description : input.description,
+          input.hsnSacCode === undefined ? row.hsn_sac_code : input.hsnSacCode,
+          input.taxRateBps ?? row.tax_rate_bps,
+          input.defaultUnitPriceMinor ?? row.default_unit_price_minor,
+          input.active ?? row.active,
+        ],
+      );
+      await insertAuditLog(client, {
+        tenantId: ctx.tenantId,
+        actorUserId: ctx.userId,
+        action: "orders.product.update",
+        entityType: "product",
+        entityId: id,
+        beforeState: row,
+        afterState: rows[0],
+        ip: ctx.ip,
+        requestId: ctx.requestId,
+      });
+      return rows[0];
+    });
+  }
+
+  async listOrderLines(ctx: RequestContext, orderId: string) {
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const scope = scopePredicate(ctx, "crm_order", "o", "orders.read", 3);
+      const order = await client.query(
+        `SELECT o.id FROM crm_orders AS o
+         WHERE o.tenant_id = $1 AND o.id = $2 AND o.deleted_at IS NULL AND ${scope.sql}`,
+        [ctx.tenantId, orderId, ...scope.params],
+      );
+      if (!order.rows[0]) throw new AppError(404, "NOT_FOUND", "Order not found");
+      const { rows } = await client.query(
+        `SELECT id, kind, sku, description, quantity, unit_amount_minor, currency_code, procurement_status
+         FROM crm_order_lines WHERE tenant_id = $1 AND order_id = $2
+         ORDER BY created_at ASC`,
+        [ctx.tenantId, orderId],
+      );
+      return rows.map((r) =>
+        filterFields(ctx, "crm_order_line", {
+          id: r.id,
+          kind: r.kind,
+          sku: r.sku,
+          description: r.description,
+          quantity: r.quantity,
+          unitAmountMinor: Number(r.unit_amount_minor),
+          currencyCode: r.currency_code,
+          procurementStatus: r.procurement_status,
+        }),
+      );
+    });
+  }
+
+  async updateOrder(ctx: RequestContext, id: string, input: { statusKey: string }) {
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const scope = scopePredicate(ctx, "crm_order", "o", "orders.update", 3);
+      const existing = await client.query<{ id: string; status_key: string }>(
+        `SELECT o.id, o.status_key FROM crm_orders AS o
+         WHERE o.tenant_id = $1 AND o.id = $2 AND o.deleted_at IS NULL AND ${scope.sql}`,
+        [ctx.tenantId, id, ...scope.params],
+      );
+      const row = existing.rows[0];
+      if (!row) throw new AppError(404, "NOT_FOUND", "Order not found");
+      const allowed = await client.query(
+        `SELECT 1 FROM status_transitions
+         WHERE tenant_id = $1 AND entity_type = 'crm_order' AND from_key = $2 AND to_key = $3`,
+        [ctx.tenantId, row.status_key, input.statusKey],
+      );
+      if ((allowed.rowCount ?? 0) === 0 && row.status_key !== input.statusKey) {
+        throw new AppError(422, "VALIDATION_ERROR", "Invalid status transition");
+      }
+      await client.query(
+        `UPDATE crm_orders SET status_key = $3 WHERE tenant_id = $1 AND id = $2`,
+        [ctx.tenantId, id, input.statusKey],
+      );
+      await insertAuditLog(client, {
+        tenantId: ctx.tenantId,
+        actorUserId: ctx.userId,
+        action: "orders.update",
+        entityType: "crm_order",
+        entityId: id,
+        beforeState: { statusKey: row.status_key },
+        afterState: { statusKey: input.statusKey },
+        ip: ctx.ip,
+        requestId: ctx.requestId,
+      });
+      return { id, statusKey: input.statusKey };
+    });
+  }
+
+  async listProcurement(ctx: RequestContext) {
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const { rows } = await client.query(
+        `SELECT l.id, l.order_id, l.kind, l.sku, l.description, l.quantity, l.procurement_status, o.customer_id
+         FROM crm_order_lines AS l
+         JOIN crm_orders AS o ON o.id = l.order_id AND o.tenant_id = l.tenant_id
+         WHERE l.tenant_id = $1 AND l.procurement_status IN ('to_order', 'ordered')
+         ORDER BY l.created_at ASC
+         LIMIT 200`,
+        [ctx.tenantId],
+      );
+      return rows.map((r) =>
+        filterFields(ctx, "crm_order_line", {
+          id: r.id,
+          orderId: r.order_id,
+          kind: r.kind,
+          sku: r.sku,
+          description: r.description,
+          quantity: r.quantity,
+          procurementStatus: r.procurement_status,
+          customerId: r.customer_id,
+        }),
+      );
+    });
+  }
+
+  async updateProcurement(
+    ctx: RequestContext,
+    lineId: string,
+    status: "to_order" | "ordered" | "received" | "deployed",
+  ) {
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const { rows } = await client.query(
+        `UPDATE crm_order_lines
+         SET procurement_status = $3
+         WHERE tenant_id = $1 AND id = $2 AND kind IN ('hardware', 'license')
+         RETURNING id, procurement_status`,
+        [ctx.tenantId, lineId, status],
+      );
+      if (!rows[0]) throw new AppError(404, "NOT_FOUND", "Procurement line not found");
+      await insertAuditLog(client, {
+        tenantId: ctx.tenantId,
+        actorUserId: ctx.userId,
+        action: "orders.procurement.update",
+        entityType: "crm_order_line",
+        entityId: lineId,
+        beforeState: null,
+        afterState: { procurementStatus: status },
+        ip: ctx.ip,
+        requestId: ctx.requestId,
+      });
+      return { id: rows[0].id, procurementStatus: rows[0].procurement_status };
     });
   }
 }

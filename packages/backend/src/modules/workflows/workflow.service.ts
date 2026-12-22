@@ -55,6 +55,68 @@ export class WorkflowService {
     });
   }
 
+  async getRule(id: string) {
+    const ctx = requireContext();
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT id, name, trigger_event, condition_json, actions_json, active, created_at
+         FROM workflow_rules WHERE tenant_id = $1 AND id = $2`,
+        [ctx.tenantId, id],
+      );
+      if (!res.rows[0]) throw new AppError(404, "NOT_FOUND", "Workflow not found");
+      return res.rows[0];
+    });
+  }
+
+  async updateRule(
+    id: string,
+    input: {
+      name?: string | undefined;
+      triggerEvent?: string | undefined;
+      condition?: Record<string, unknown> | undefined;
+      actions?: WorkflowAction[] | undefined;
+      active?: boolean | undefined;
+    },
+  ) {
+    const ctx = requireContext();
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const existing = await client.query(
+        `SELECT id, name, trigger_event, condition_json, actions_json, active
+         FROM workflow_rules WHERE tenant_id = $1 AND id = $2`,
+        [ctx.tenantId, id],
+      );
+      const row = existing.rows[0];
+      if (!row) throw new AppError(404, "NOT_FOUND", "Workflow not found");
+      const res = await client.query(
+        `UPDATE workflow_rules
+         SET name = $3, trigger_event = $4, condition_json = $5::jsonb, actions_json = $6::jsonb, active = $7
+         WHERE tenant_id = $1 AND id = $2
+         RETURNING id, name, trigger_event, condition_json, actions_json, active, created_at`,
+        [
+          ctx.tenantId,
+          id,
+          input.name ?? row.name,
+          input.triggerEvent ?? row.trigger_event,
+          JSON.stringify(input.condition ?? row.condition_json),
+          JSON.stringify(input.actions ?? row.actions_json),
+          input.active ?? row.active,
+        ],
+      );
+      await insertAuditLog(client, {
+        tenantId: ctx.tenantId,
+        actorUserId: ctx.userId,
+        action: "workflows.update",
+        entityType: "workflow_rule",
+        entityId: id,
+        beforeState: row,
+        afterState: res.rows[0],
+        ip: ctx.ip,
+        requestId: ctx.requestId,
+      });
+      return res.rows[0];
+    });
+  }
+
   async listRuns() {
     const ctx = requireContext();
     return withTenant(this.pool, ctx.tenantId, async (client) => {

@@ -1,6 +1,7 @@
 import { Router, type RequestHandler } from "express";
 import { z } from "zod";
 import { authorize } from "../../middleware/authorize.js";
+import { OPENAPI_DOCUMENT } from "../../openapi.js";
 import type { ApiKeysService } from "./api-keys.service.js";
 
 const createApiKeySchema = z
@@ -25,20 +26,7 @@ export function createApiKeysRouter(deps: {
   const router = Router();
 
   router.get("/openapi.json", (_req, res) => {
-    res.json({
-      openapi: "3.1.0",
-      info: {
-        title: "Dynamic CRM API",
-        version: "1.1.0",
-      },
-      paths: {
-        "/api/v1/customers": { get: { summary: "List customers" }, post: { summary: "Create customer" } },
-        "/api/v1/tickets": { get: { summary: "List tickets" }, post: { summary: "Create ticket" } },
-        "/api/v1/products": { get: { summary: "List products" }, post: { summary: "Create product" } },
-        "/api/v1/workflows": { get: { summary: "List workflow rules" }, post: { summary: "Create workflow rule" } },
-        "/api/v1/webhooks": { get: { summary: "List webhook endpoints" }, post: { summary: "Create webhook endpoint" } },
-      },
-    });
+    res.json(OPENAPI_DOCUMENT);
   });
 
   router.use(deps.authenticate);
@@ -69,9 +57,34 @@ export function createApiKeysRouter(deps: {
     }
   });
 
+  router.get("/notifications", async (_req, res, next) => {
+    try {
+      res.json({ items: await deps.service.listNotifications() });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.get("/notifications/preferences", async (_req, res, next) => {
     try {
       res.json({ items: await deps.service.listNotificationPreferences() });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get("/notification-preferences", async (_req, res, next) => {
+    try {
+      res.json({ items: await deps.service.listNotificationPreferences() });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.put("/notification-preferences", async (req, res, next) => {
+    try {
+      const body = notifPrefSchema.parse(req.body);
+      res.json(await deps.service.upsertNotificationPreference(body));
     } catch (err) {
       next(err);
     }

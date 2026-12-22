@@ -198,6 +198,50 @@ export function createRbacRouter(deps: {
     }
   });
 
+  router.get("/teams", authorize("users.read"), async (_req, res, next) => {
+    try {
+      const ctx = requireContext();
+      res.status(200).json({ data: await deps.rbacService.listTeams(ctx) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post("/teams", authorize("users.update"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const body = z
+        .object({
+          name: z.string().min(1).max(120),
+          description: z.string().max(400).nullable().optional(),
+          memberIds: z.array(z.string().uuid()).optional(),
+        })
+        .strict()
+        .parse(req.body);
+      res.status(201).json(await deps.rbacService.createTeam(ctx, body));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch("/teams/:id", authorize("users.update"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const id = z.string().uuid().parse(req.params["id"]);
+      const body = z
+        .object({
+          name: z.string().min(1).max(120).optional(),
+          description: z.string().max(400).nullable().optional(),
+          memberIds: z.array(z.string().uuid()).optional(),
+        })
+        .strict()
+        .parse(req.body);
+      res.status(200).json(await deps.rbacService.updateTeam(ctx, id, body));
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.patch("/users/:id", authorize("users.update"), async (req, res, next) => {
     try {
       const ctx = requireContext();

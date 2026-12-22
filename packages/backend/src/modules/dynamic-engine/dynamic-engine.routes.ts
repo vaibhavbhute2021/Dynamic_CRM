@@ -171,6 +171,24 @@ export function createDynamicEngineRouter(deps: {
     }
   });
 
+  router.patch("/custom-entities/:id", authorize("custom_fields.manage"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const id = z.string().uuid().parse(req.params["id"]);
+      const body = z
+        .object({
+          label: z.string().min(1).max(80).optional(),
+          pluralLabel: z.string().min(1).max(80).optional(),
+          description: z.string().max(400).nullable().optional(),
+        })
+        .strict()
+        .parse(req.body);
+      res.status(200).json(await deps.service.updateEntity(ctx, id, body));
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Generic /records/:entity endpoints (FR-DYN-04)
   router.get("/records/:entity", authorize("records.read"), async (req, res, next) => {
     try {
@@ -217,6 +235,81 @@ export function createDynamicEngineRouter(deps: {
       const body = updateRecordSchema.parse(req.body);
       const updated = await deps.service.updateCustomRecord(ctx, entity, id, body);
       res.status(200).json(updated);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete("/records/:entity/:id", authorize("records.delete"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const entity = z.string().regex(KEY_RE).parse(req.params["entity"]);
+      const id = z.string().uuid().parse(req.params["id"]);
+      res.status(200).json(await deps.service.deleteCustomRecord(ctx, entity, id));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post("/records/:entity/bulk", authorize("records.update"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const entity = z.string().regex(KEY_RE).parse(req.params["entity"]);
+      const body = z
+        .object({
+          ids: z.array(z.string().uuid()).min(1).max(100),
+          patch: updateRecordSchema,
+        })
+        .strict()
+        .parse(req.body);
+      res.status(200).json(await deps.service.bulkUpdateCustomRecords(ctx, entity, body));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get("/status-lifecycles/:entity", authorize("custom_fields.read"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const entity = z.string().regex(/^[a-z][a-z0-9_]{0,39}$/).parse(req.params["entity"]);
+      res.status(200).json(await deps.service.getStatusLifecycle(ctx, entity));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.put("/status-lifecycles/:entity", authorize("custom_fields.manage"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const entity = z.string().regex(/^[a-z][a-z0-9_]{0,39}$/).parse(req.params["entity"]);
+      const body = z
+        .object({
+          statuses: z.array(
+            z
+              .object({
+                key: z.string().regex(KEY_RE),
+                label: z.string().min(1).max(80),
+                sortOrder: z.number().int(),
+                category: z.enum(["open", "pending", "closed"]),
+                isInitial: z.boolean(),
+                isTerminal: z.boolean(),
+                pausesSla: z.boolean().optional(),
+              })
+              .strict(),
+          ),
+          transitions: z.array(
+            z
+              .object({
+                fromKey: z.string().regex(KEY_RE),
+                toKey: z.string().regex(KEY_RE),
+                clientAllowed: z.boolean().optional(),
+              })
+              .strict(),
+          ),
+        })
+        .strict()
+        .parse(req.body);
+      res.status(200).json(await deps.service.putStatusLifecycle(ctx, entity, body));
     } catch (err) {
       next(err);
     }

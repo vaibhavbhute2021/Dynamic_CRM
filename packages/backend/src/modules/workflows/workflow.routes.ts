@@ -66,6 +66,25 @@ export function createWorkflowRouter(deps: {
     }
   });
 
+  router.get("/workflows/:id", authorize("workflows.read"), async (req, res, next) => {
+    try {
+      const id = z.string().uuid().parse(req.params.id);
+      res.json(await deps.service.getRule(id));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch("/workflows/:id", authorize("workflows.manage"), async (req, res, next) => {
+    try {
+      const id = z.string().uuid().parse(req.params.id);
+      const body = createRuleSchema.partial().strict().parse(req.body);
+      res.json(await deps.service.updateRule(id, body));
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.post("/approvals/:id/decide", authorize("workflows.manage"), async (req, res, next) => {
     try {
       const id = z.string().uuid().parse(req.params.id);

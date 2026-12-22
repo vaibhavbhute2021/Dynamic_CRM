@@ -119,9 +119,11 @@ export function createInventoryRouter(deps: {
         "/stock-movements",
         "/purchase-orders",
         "/goods-receipts",
-        "/orders",
+        "/orders/:id/reserve",
+        "/orders/:id/fulfil",
         "/stock-transfers",
         "/stock-adjustments",
+        "/stock-counts",
         "/inventory",
       ],
       deps.moduleGuard,
@@ -255,6 +257,31 @@ export function createInventoryRouter(deps: {
     try {
       const body = adjustStockSchema.parse(req.body);
       res.status(201).json(await deps.service.adjustStock(body));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post("/stock-counts", authorize("inventory.count"), async (req, res, next) => {
+    try {
+      const body = z
+        .object({
+          warehouseId: z.string().uuid(),
+          lines: z
+            .array(
+              z
+                .object({
+                  productId: z.string().uuid(),
+                  locationId: z.string().uuid(),
+                  countedQty: z.string().regex(/^\d+(\.\d{1,4})?$/),
+                })
+                .strict(),
+            )
+            .min(1),
+        })
+        .strict()
+        .parse(req.body);
+      res.status(201).json(await deps.service.createStockCount(body));
     } catch (err) {
       next(err);
     }

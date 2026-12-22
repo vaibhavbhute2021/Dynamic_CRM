@@ -67,6 +67,7 @@ export class BillingService {
     private readonly pool: Pool,
     private readonly notifier: Notifier,
     private readonly razorpayWebhookSecret: string,
+    private readonly stripeWebhookSecret = "dev-stripe-webhook-secret",
   ) {}
 
   async publicSignup(input: PublicSignupInput) {
@@ -478,6 +479,69 @@ export class BillingService {
           [sub.tenant_id, sub.subscription_id],
         );
       });
+      return { deduplicated: false, subscriptionStatus: "past_due", graceUntil };
+    }
+
+    return { deduplicated: false, eventType: payload.eventType };
+  }
+
+  async handleStripeWebhook(
+    rawBody: Buffer | string,
+    signatureHeader: string | undefined,
+    payload: {
+      eventId: string;
+      eventType: string;
+      gatewaySubscriptionId: string;
+      amountMinor?: number | undefined;
+    },
+  ) {
+    if (!signatureHeader) {
+      throw new AppError(401, "UNAUTHENTICATED", "Missing Stripe webhook signature");
+    }
+    const expected = createHmac("sha256", this.stripeWebhookSecret).update(rawBody).digest("hex");
+    const sigBuf = Buffer.from(signatureHeader, "utf8");
+    const expBuf = Buffer.from(expected, "utf8");
+    if (sigBuf.length !== expBuf.length || !timingSafeEqual(sigBuf, expBuf)) {
+      throw new AppError(401, "UNAUTHENTICATED", "Invalid Stripe webhook signature");
+    }
+
+    const dedup = await this.pool.query(
+      `INSERT INTO billing_webhook_events (gateway, event_id, event_type, payload)
+       VALUES ('stripe', $1, $2, $3::jsonb)
+       ON CONFLICT (gateway, event_id) DO NOTHING
+       RETURNING id`,
+      [payload.eventId, payload.eventType, JSON.stringify(payload)],
+    );
+    if (dedup.rowCount === 0) {
+      return { deduplicated: true };
+    }
+
+    const subLookup = await this.pool.query<{
+      tenant_id: string;
+      subscription_id: string;
+    }>(`SELECT * FROM platform_lookup_subscription_tenant($1)`, [payload.gatewaySubscriptionId]);
+    const sub = subLookup.rows[0];
+    if (!sub) {
+      return { deduplicated: false, ignored: true };
+    }
+
+    if (payload.eventType === "invoice.paid" || payload.eventType === "customer.subscription.updated") {
+      await this.pool.query(`SELECT platform_set_tenant_status($1, 'active', 'active', NULL)`, [sub.tenant_id]);
+      await withTenant(this.pool, sub.tenant_id, async (client) => {
+        await client.query(`UPDATE tenant_subscriptions SET status = 'active' WHERE tenant_id = $1 AND id = $2`, [
+          sub.tenant_id,
+          sub.subscription_id,
+        ]);
+      });
+      return { deduplicated: false, subscriptionStatus: "active" };
+    }
+
+    if (payload.eventType === "invoice.payment_failed") {
+      const graceUntil = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+      await this.pool.query(`SELECT platform_set_tenant_status($1, 'active', 'past_due', $2::timestamptz)`, [
+        sub.tenant_id,
+        graceUntil,
+      ]);
       return { deduplicated: false, subscriptionStatus: "past_due", graceUntil };
     }
 

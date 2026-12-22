@@ -327,6 +327,50 @@ export async function getCustomEntityByKey(
   };
 }
 
+export async function updateCustomEntity(
+  client: PoolClient,
+  tenantId: string,
+  id: string,
+  input: { label?: string | undefined; pluralLabel?: string | undefined; description?: string | null | undefined },
+): Promise<CustomEntityRecord | null> {
+  const { rows } = await client.query<{
+    id: string;
+    tenant_id: string;
+    key: string;
+    label: string;
+    plural_label: string;
+    description: string | null;
+    archived_at: Date | null;
+  }>(
+    `UPDATE custom_entity_definitions
+     SET label = COALESCE($3, label),
+         plural_label = COALESCE($4, plural_label),
+         description = CASE WHEN $5::boolean THEN $6 ELSE description END,
+         updated_at = now()
+     WHERE tenant_id = $1 AND id = $2 AND archived_at IS NULL
+     RETURNING id, tenant_id, key, label, plural_label, description, archived_at`,
+    [
+      tenantId,
+      id,
+      input.label ?? null,
+      input.pluralLabel ?? null,
+      input.description !== undefined,
+      input.description ?? null,
+    ],
+  );
+  const r = rows[0];
+  if (!r) return null;
+  return {
+    id: r.id,
+    tenantId: r.tenant_id,
+    key: r.key,
+    label: r.label,
+    pluralLabel: r.plural_label,
+    description: r.description,
+    archivedAt: r.archived_at ? r.archived_at.toISOString() : null,
+  };
+}
+
 export async function insertCustomEntity(
   client: PoolClient,
   input: { tenantId: string; key: string; label: string; pluralLabel: string; description: string | null },

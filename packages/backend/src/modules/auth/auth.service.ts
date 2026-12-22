@@ -584,6 +584,80 @@ export class AuthService {
     });
   }
 
+  async getMe(ctx: RequestContext) {
+    return withTenant(this.deps.pool, ctx.tenantId, async (client) => {
+      const { rows } = await client.query<{
+        id: string;
+        email: string;
+        full_name: string;
+        locale: string;
+        timezone: string;
+        customer_id: string | null;
+      }>(
+        `SELECT id, email::text, full_name, locale, timezone, customer_id
+         FROM users WHERE tenant_id = $1 AND id = $2`,
+        [ctx.tenantId, ctx.userId],
+      );
+      const row = rows[0];
+      if (!row) throw new AppError(404, "NOT_FOUND", "User not found");
+      return {
+        id: row.id,
+        email: row.email,
+        fullName: row.full_name,
+        locale: row.locale,
+        timezone: row.timezone,
+        customerId: row.customer_id,
+      };
+    });
+  }
+
+  async updateMe(
+    ctx: RequestContext,
+    input: { fullName?: string | undefined; locale?: string | undefined; timezone?: string | undefined },
+  ) {
+    return withTenant(this.deps.pool, ctx.tenantId, async (client) => {
+      const before = await client.query(
+        `SELECT full_name, locale, timezone FROM users WHERE tenant_id = $1 AND id = $2`,
+        [ctx.tenantId, ctx.userId],
+      );
+      if (!before.rows[0]) throw new AppError(404, "NOT_FOUND", "User not found");
+      const { rows } = await client.query<{
+        id: string;
+        email: string;
+        full_name: string;
+        locale: string;
+        timezone: string;
+      }>(
+        `UPDATE users
+         SET full_name = COALESCE($3, full_name),
+             locale = COALESCE($4, locale),
+             timezone = COALESCE($5, timezone)
+         WHERE tenant_id = $1 AND id = $2
+         RETURNING id, email::text, full_name, locale, timezone`,
+        [ctx.tenantId, ctx.userId, input.fullName ?? null, input.locale ?? null, input.timezone ?? null],
+      );
+      await insertAuditLog(client, {
+        tenantId: ctx.tenantId,
+        actorUserId: ctx.userId,
+        action: "auth.me.update",
+        entityType: "user",
+        entityId: ctx.userId,
+        beforeState: before.rows[0],
+        afterState: rows[0],
+        ip: ctx.ip,
+        requestId: ctx.requestId,
+      });
+      const row = rows[0]!;
+      return {
+        id: row.id,
+        email: row.email,
+        fullName: row.full_name,
+        locale: row.locale,
+        timezone: row.timezone,
+      };
+    });
+  }
+
   async listSessions(ctx: RequestContext) {
     return withTenant(this.deps.pool, ctx.tenantId, async (client) => {
       const { rows } = await client.query<{

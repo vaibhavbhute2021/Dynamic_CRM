@@ -46,6 +46,13 @@ test("Phase 3 Orders, GST Billing, and Inventory integration suite", {
   const port = (server.address() as AddressInfo).port;
   const baseUrl = `http://127.0.0.1:${port}/api/v1`;
 
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await runtimePool.end();
+    await adminPool.end();
+  });
+
   const suffix = randomUUID().slice(0, 8);
   const email = `p3-admin-${suffix}@example.com`;
   const password = "Phase3StrongPassword!123";
@@ -74,23 +81,16 @@ test("Phase 3 Orders, GST Billing, and Inventory integration suite", {
   const roleId = roleRes.rows[0]!.id;
 
   const customerId = randomUUID();
-  // Hide internal_cost_notes on crm_invoices for PDF filter test
   await adminPool.query(
     `INSERT INTO field_permissions (tenant_id, role_id, entity_key, field_key, access)
-     VALUES ($1, $2, 'crm_invoices', 'internal_cost_notes', 'none')`,
+     VALUES ($1, $2, 'crm_invoices', 'internal_cost_notes', 'hidden')`,
     [tenantId, roleId],
   );
   await adminPool.query(
-    `INSERT INTO crm_customers (id, tenant_id, name, status_key, owner_id) VALUES ($1, $2, 'Acme Buyer', 'active', $3)`,
+    `INSERT INTO crm_customers (id, tenant_id, name, status_key, account_owner_user_id)
+     VALUES ($1, $2, 'Acme Buyer', 'active', $3)`,
     [customerId, tenantId, userId],
   );
-
-  t.after(async () => {
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    await runtimePool.end();
-    await adminPool.end();
-  });
 
   const loginRes = await fetch(`${baseUrl}/auth/login`, {
     method: "POST",
@@ -121,8 +121,10 @@ test("Phase 3 Orders, GST Billing, and Inventory integration suite", {
         sku: `SKU-${suffix}`,
         name: "Industrial Sensor",
         hsnSacCode: "9031",
-        gstRateBps: 1800,
-        unitPriceMinor: 100000,
+        kind: "hardware",
+        taxRateBps: 1800,
+        trackInventory: true,
+        defaultUnitPriceMinor: 100000,
       }),
     });
     assert.equal(prodRes.status, 201);
@@ -241,13 +243,13 @@ test("Phase 3 Orders, GST Billing, and Inventory integration suite", {
         customerId,
         quoteNumber: `QT-${suffix}`,
         placeOfSupplyState: "27",
-        lines: [{ productId, description: "Industrial Sensor", qty: "2.0000", unitPriceMinor: 100000, taxRateBps: 1800 }],
+        lines: [{ productId, description: "Industrial Sensor", quantity: "2.0000", unitPriceMinor: 100000, taxRateBps: 1800 }],
       }),
     });
     assert.equal(qRes.status, 201);
-    const quote = (await qRes.json()) as { id: string; grand_total_minor: string };
+    const quote = (await qRes.json()) as { id: string; grandTotalMinor: number };
     quoteId = quote.id;
-    assert.equal(quote.grand_total_minor, "236000");
+    assert.equal(quote.grandTotalMinor, 236000);
 
     const convRes = await fetch(`${baseUrl}/quotes/${quoteId}/convert`, {
       method: "POST",
@@ -260,7 +262,7 @@ test("Phase 3 Orders, GST Billing, and Inventory integration suite", {
     const invRes = await fetch(`${baseUrl}/invoices`, {
       method: "POST",
       headers: authHeaders,
-      body: JSON.stringify({ orderId, invoiceNumber: `INV-${suffix}`, issueNow: true }),
+      body: JSON.stringify({ orderId, invoiceNumber: `INV-${suffix}`, issueImmediately: true }),
     });
     assert.equal(invRes.status, 201);
     invoiceId = ((await invRes.json()) as { id: string }).id;
@@ -280,10 +282,49 @@ test("Phase 3 Orders, GST Billing, and Inventory integration suite", {
     const payBody = (await payRes.json()) as { invoiceStatus: string };
     assert.equal(payBody.invoiceStatus, "paid");
 
-    const pdfRes = await fetch(`${baseUrl}/invoices/${invoiceId}/pdf`, { headers: authHeaders });
+    const financeEmail = `p3-finance-${suffix}@example.com`;
+    const financeHash = await hashPassword("Phase3FinancePassword!123");
+    const financeRole = await adminPool.query<{ id: string }>(
+      `INSERT INTO roles (tenant_id, key, name, is_system, is_owner)
+       VALUES ($1, 'finance_reader', 'Finance Reader', false, false) RETURNING id`,
+      [tenantId],
+    );
+    const financeRoleId = financeRole.rows[0]!.id;
+    await adminPool.query(
+      `INSERT INTO role_permissions (tenant_id, role_id, permission_key, scope)
+       VALUES ($1, $2, 'invoices.read', 'all')`,
+      [tenantId, financeRoleId],
+    );
+    await adminPool.query(
+      `INSERT INTO field_permissions (tenant_id, role_id, entity_key, field_key, access)
+       VALUES ($1, $2, 'crm_invoices', 'internal_cost_notes', 'hidden')`,
+      [tenantId, financeRoleId],
+    );
+    const financeUser = await adminPool.query<{ id: string }>(
+      `INSERT INTO users (tenant_id, email, full_name, password_hash, role, status, timezone, email_verified_at)
+       VALUES ($1, $2, 'Finance Reader', $3, 'account_manager', 'active', 'Asia/Kolkata', now()) RETURNING id`,
+      [tenantId, financeEmail, financeHash],
+    );
+    await adminPool.query(
+      `INSERT INTO user_roles (tenant_id, user_id, role_id) VALUES ($1, $2, $3)`,
+      [tenantId, financeUser.rows[0]!.id, financeRoleId],
+    );
+    const financeLogin = await fetch(`${baseUrl}/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: financeEmail, password: "Phase3FinancePassword!123" }),
+    });
+    assert.equal(financeLogin.status, 200);
+    const financeToken = ((await financeLogin.json()) as { accessToken: string }).accessToken;
+
+    const pdfRes = await fetch(`${baseUrl}/invoices/${invoiceId}/pdf`, {
+      headers: { authorization: `Bearer ${financeToken}` },
+    });
     assert.equal(pdfRes.status, 200);
-    const pdf = (await pdfRes.json()) as { custom_attributes?: Record<string, unknown> };
-    assert.equal(pdf.custom_attributes?.["internal_cost_notes"], undefined);
+    assert.match(pdfRes.headers.get("content-type") ?? "", /pdf/);
+    const pdfText = await pdfRes.text();
+    assert.equal(pdfText.includes("secret-margin"), false);
+    assert.equal(pdfText.includes("internal_cost_notes"), false);
   });
 
   await t.test("inv.concurrent_reservation_no_oversell", async () => {
@@ -308,7 +349,7 @@ test("Phase 3 Orders, GST Billing, and Inventory integration suite", {
         customerId,
         quoteNumber: `QT-C1-${suffix}`,
         placeOfSupplyState: "27",
-        lines: [{ productId, description: "Sensor", qty: "1.0000", unitPriceMinor: 100000, taxRateBps: 1800 }],
+        lines: [{ productId, description: "Sensor", quantity: "1.0000", unitPriceMinor: 100000, taxRateBps: 1800 }],
       }),
     });
     const q1Json = (await q1.json()) as { id: string };
@@ -326,7 +367,7 @@ test("Phase 3 Orders, GST Billing, and Inventory integration suite", {
         customerId,
         quoteNumber: `QT-C2-${suffix}`,
         placeOfSupplyState: "27",
-        lines: [{ productId, description: "Sensor", qty: "1.0000", unitPriceMinor: 100000, taxRateBps: 1800 }],
+        lines: [{ productId, description: "Sensor", quantity: "1.0000", unitPriceMinor: 100000, taxRateBps: 1800 }],
       }),
     });
     const q2Json = (await q2.json()) as { id: string };

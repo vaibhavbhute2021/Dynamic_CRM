@@ -1,14 +1,24 @@
+import { PERMISSION_KEY_SET } from "@dynamic-crm/shared-types";
 import type { Pool } from "pg";
 import { requireContext } from "../../context/als.js";
 import { withTenant } from "../../db/with-tenant.js";
 import { AppError } from "../../errors/app-error.js";
 import { generateOpaqueToken, sha256Hex } from "../auth/totp.js";
 
+function assertCatalogScopes(scopes: string[]): void {
+  for (const scope of scopes) {
+    if (!PERMISSION_KEY_SET.has(scope)) {
+      throw new AppError(422, "VALIDATION_ERROR", "Unknown API key scope");
+    }
+  }
+}
+
 export class ApiKeysService {
   constructor(private readonly pool: Pool) {}
 
   async createApiKey(name: string, scopes: string[]) {
     const ctx = requireContext();
+    assertCatalogScopes(scopes);
     const rawKey = `dcrm_${generateOpaqueToken(24)}`;
     const keyHash = sha256Hex(rawKey);
     const keyPrefix = rawKey.slice(0, 12);
@@ -66,7 +76,66 @@ export class ApiKeysService {
     if (row.tenant_status !== "active") {
       throw new AppError(403, "TENANT_SUSPENDED", "Tenant is not active");
     }
+    await withTenant(this.pool, row.tenant_id, async (client) => {
+      await client.query(`UPDATE api_keys SET last_used_at = now() WHERE tenant_id = $1 AND id = $2`, [
+        row.tenant_id,
+        row.id,
+      ]);
+    });
     return row;
+  }
+
+  async listPersonalTokens() {
+    const ctx = requireContext();
+    if (!ctx.userId) throw new AppError(401, "UNAUTHENTICATED", "User session required");
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT id, name, key_prefix, scopes, last_used_at, revoked_at, created_at
+         FROM api_keys
+         WHERE tenant_id = $1 AND created_by = $2
+         ORDER BY created_at DESC`,
+        [ctx.tenantId, ctx.userId],
+      );
+      return res.rows;
+    });
+  }
+
+  async createPersonalToken(name: string, scopes: string[]) {
+    const ctx = requireContext();
+    if (!ctx.userId) throw new AppError(401, "UNAUTHENTICATED", "User session required");
+    return this.createApiKey(name, scopes);
+  }
+
+  async revokePersonalToken(id: string) {
+    const ctx = requireContext();
+    if (!ctx.userId) throw new AppError(401, "UNAUTHENTICATED", "User session required");
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const res = await client.query(
+        `UPDATE api_keys SET revoked_at = now()
+         WHERE tenant_id = $1 AND id = $2 AND created_by = $3 AND revoked_at IS NULL
+         RETURNING id, revoked_at`,
+        [ctx.tenantId, id, ctx.userId],
+      );
+      if (!res.rows[0]) {
+        throw new AppError(404, "NOT_FOUND", "API token not found");
+      }
+      return res.rows[0];
+    });
+  }
+
+  async listNotifications() {
+    const ctx = requireContext();
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const res = await client.query(
+        `SELECT id, kind, title, body, link_path, read_at, created_at
+         FROM notifications
+         WHERE tenant_id = $1 AND user_id = $2
+         ORDER BY created_at DESC
+         LIMIT 100`,
+        [ctx.tenantId, ctx.userId],
+      );
+      return res.rows;
+    });
   }
 
   async listNotificationPreferences() {

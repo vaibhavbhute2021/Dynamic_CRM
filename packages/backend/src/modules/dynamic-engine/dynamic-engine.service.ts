@@ -29,6 +29,7 @@ import {
   insertCustomField,
   listCustomEntities,
   listCustomFields,
+  updateCustomEntity,
   updateCustomField,
 } from "./dynamic-engine.repository.js";
 import { type FilterClause, buildFilterSql } from "./filter-builder.js";
@@ -333,6 +334,29 @@ export class DynamicEngineService {
     });
   }
 
+  async updateEntity(
+    ctx: RequestContext,
+    id: string,
+    input: { label?: string | undefined; pluralLabel?: string | undefined; description?: string | null | undefined },
+  ): Promise<CustomEntityRecord> {
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const updated = await updateCustomEntity(client, ctx.tenantId, id, input);
+      if (!updated) throw new AppError(404, "NOT_FOUND", "Custom entity not found");
+      await insertAuditLog(client, {
+        tenantId: ctx.tenantId,
+        actorUserId: ctx.userId,
+        action: "dynamic.entity.update",
+        entityType: "custom_entity",
+        entityId: id,
+        beforeState: null,
+        afterState: updated,
+        ip: ctx.ip,
+        requestId: ctx.requestId,
+      });
+      return updated;
+    });
+  }
+
   // Generic /records/:entity operations
   async queryCustomRecords(
     ctx: RequestContext,
@@ -574,6 +598,140 @@ export class DynamicEngineService {
       });
 
       return filterFields(ctx, `custom:${entityKey}`, record as unknown as Record<string, unknown>);
+    });
+  }
+
+  async deleteCustomRecord(ctx: RequestContext, entityKey: string, recordId: string) {
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const entity = await getCustomEntityByKey(client, ctx.tenantId, entityKey);
+      if (!entity) throw new AppError(404, "NOT_FOUND", `Unknown entity: ${entityKey}`);
+      const scope = scopePredicate(ctx, "custom_record", "", "records.delete", 4);
+      const { rows } = await client.query<{ id: string }>(
+        `UPDATE custom_records SET deleted_at = now()
+         WHERE tenant_id = $1 AND entity_id = $2 AND id = $3 AND deleted_at IS NULL AND ${scope.sql}
+         RETURNING id`,
+        [ctx.tenantId, entity.id, recordId, ...scope.params],
+      );
+      if (!rows[0]) throw new AppError(404, "NOT_FOUND", "Record not found");
+      await insertAuditLog(client, {
+        tenantId: ctx.tenantId,
+        actorUserId: ctx.userId,
+        action: "dynamic.record.delete",
+        entityType: `custom:${entityKey}`,
+        entityId: recordId,
+        beforeState: { id: recordId },
+        afterState: { deleted: true },
+        ip: ctx.ip,
+        requestId: ctx.requestId,
+      });
+      return { id: recordId, deleted: true };
+    });
+  }
+
+  async bulkUpdateCustomRecords(
+    ctx: RequestContext,
+    entityKey: string,
+    input: { ids: string[]; patch: { title?: string | undefined; customAttributes?: Record<string, unknown> | undefined } },
+  ) {
+    const results = [];
+    for (const id of input.ids) {
+      results.push(await this.updateCustomRecord(ctx, entityKey, id, input.patch));
+    }
+    return { data: results };
+  }
+
+  async getStatusLifecycle(ctx: RequestContext, entityType: string) {
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const statuses = await client.query(
+        `SELECT key, label, sort_order, category, is_initial, is_terminal, pauses_sla
+         FROM status_definitions
+         WHERE tenant_id = $1 AND entity_type = $2 AND archived_at IS NULL
+         ORDER BY sort_order ASC`,
+        [ctx.tenantId, entityType],
+      );
+      const transitions = await client.query(
+        `SELECT from_key, to_key, client_allowed
+         FROM status_transitions
+         WHERE tenant_id = $1 AND entity_type = $2`,
+        [ctx.tenantId, entityType],
+      );
+      return { statuses: statuses.rows, transitions: transitions.rows };
+    });
+  }
+
+  async putStatusLifecycle(
+    ctx: RequestContext,
+    entityType: string,
+    input: {
+      statuses: Array<{
+        key: string;
+        label: string;
+        sortOrder: number;
+        category: "open" | "pending" | "closed";
+        isInitial: boolean;
+        isTerminal: boolean;
+        pausesSla?: boolean | undefined;
+      }>;
+      transitions: Array<{ fromKey: string; toKey: string; clientAllowed?: boolean | undefined }>;
+    },
+  ) {
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      for (const s of input.statuses) {
+        await client.query(
+          `INSERT INTO status_definitions (tenant_id, entity_type, key, label, sort_order, category, is_initial, is_terminal, pauses_sla)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+           ON CONFLICT (tenant_id, entity_type, key)
+           DO UPDATE SET label = EXCLUDED.label, sort_order = EXCLUDED.sort_order, category = EXCLUDED.category,
+                         is_initial = EXCLUDED.is_initial, is_terminal = EXCLUDED.is_terminal, pauses_sla = EXCLUDED.pauses_sla`,
+          [
+            ctx.tenantId,
+            entityType,
+            s.key,
+            s.label,
+            s.sortOrder,
+            s.category,
+            s.isInitial,
+            s.isTerminal,
+            s.pausesSla ?? false,
+          ],
+        );
+      }
+      await client.query(`DELETE FROM status_transitions WHERE tenant_id = $1 AND entity_type = $2`, [
+        ctx.tenantId,
+        entityType,
+      ]);
+      for (const t of input.transitions) {
+        await client.query(
+          `INSERT INTO status_transitions (tenant_id, entity_type, from_key, to_key, client_allowed)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [ctx.tenantId, entityType, t.fromKey, t.toKey, t.clientAllowed ?? false],
+        );
+      }
+      await insertAuditLog(client, {
+        tenantId: ctx.tenantId,
+        actorUserId: ctx.userId,
+        action: "dynamic.status_lifecycle.put",
+        entityType,
+        entityId: null,
+        beforeState: null,
+        afterState: input,
+        ip: ctx.ip,
+        requestId: ctx.requestId,
+      });
+      const statuses = await client.query(
+        `SELECT key, label, sort_order, category, is_initial, is_terminal, pauses_sla
+         FROM status_definitions
+         WHERE tenant_id = $1 AND entity_type = $2 AND archived_at IS NULL
+         ORDER BY sort_order ASC`,
+        [ctx.tenantId, entityType],
+      );
+      const transitions = await client.query(
+        `SELECT from_key, to_key, client_allowed
+         FROM status_transitions
+         WHERE tenant_id = $1 AND entity_type = $2`,
+        [ctx.tenantId, entityType],
+      );
+      return { statuses: statuses.rows, transitions: transitions.rows };
     });
   }
 }

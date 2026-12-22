@@ -389,6 +389,96 @@ export class RbacService {
     }
   }
 
+  async listTeams(ctx: RequestContext) {
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const { rows } = await client.query(
+        `SELECT t.id, t.name, t.description,
+                COALESCE(array_agg(tm.user_id) FILTER (WHERE tm.user_id IS NOT NULL), '{}') AS member_ids
+         FROM teams t
+         LEFT JOIN team_members tm ON tm.tenant_id = t.tenant_id AND tm.team_id = t.id
+         WHERE t.tenant_id = $1
+         GROUP BY t.id
+         ORDER BY t.name ASC`,
+        [ctx.tenantId],
+      );
+      return rows.map((r) => ({
+        id: r.id,
+        name: r.name,
+        description: r.description,
+        memberIds: r.member_ids,
+      }));
+    });
+  }
+
+  async createTeam(ctx: RequestContext, input: { name: string; description?: string | null | undefined; memberIds?: string[] | undefined }) {
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const { rows } = await client.query<{ id: string }>(
+        `INSERT INTO teams (tenant_id, name, description) VALUES ($1, $2, $3) RETURNING id`,
+        [ctx.tenantId, input.name, input.description ?? null],
+      );
+      const id = rows[0]!.id;
+      for (const userId of input.memberIds ?? []) {
+        await client.query(
+          `INSERT INTO team_members (tenant_id, team_id, user_id) VALUES ($1, $2, $3)
+           ON CONFLICT DO NOTHING`,
+          [ctx.tenantId, id, userId],
+        );
+      }
+      await insertAuditLog(client, {
+        tenantId: ctx.tenantId,
+        actorUserId: ctx.userId,
+        action: "rbac.team.create",
+        entityType: "team",
+        entityId: id,
+        beforeState: null,
+        afterState: input,
+        ip: ctx.ip,
+        requestId: ctx.requestId,
+      });
+      return { id, name: input.name, description: input.description ?? null, memberIds: input.memberIds ?? [] };
+    });
+  }
+
+  async updateTeam(
+    ctx: RequestContext,
+    teamId: string,
+    input: { name?: string | undefined; description?: string | null | undefined; memberIds?: string[] | undefined },
+  ) {
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const existing = await client.query(`SELECT id, name, description FROM teams WHERE tenant_id = $1 AND id = $2`, [
+        ctx.tenantId,
+        teamId,
+      ]);
+      if (!existing.rows[0]) throw new AppError(404, "NOT_FOUND", "Team not found");
+      await client.query(
+        `UPDATE teams SET name = COALESCE($3, name), description = COALESCE($4, description)
+         WHERE tenant_id = $1 AND id = $2`,
+        [ctx.tenantId, teamId, input.name ?? null, input.description === undefined ? null : input.description],
+      );
+      if (input.memberIds) {
+        await client.query(`DELETE FROM team_members WHERE tenant_id = $1 AND team_id = $2`, [ctx.tenantId, teamId]);
+        for (const userId of input.memberIds) {
+          await client.query(
+            `INSERT INTO team_members (tenant_id, team_id, user_id) VALUES ($1, $2, $3)`,
+            [ctx.tenantId, teamId, userId],
+          );
+        }
+      }
+      await insertAuditLog(client, {
+        tenantId: ctx.tenantId,
+        actorUserId: ctx.userId,
+        action: "rbac.team.update",
+        entityType: "team",
+        entityId: teamId,
+        beforeState: existing.rows[0],
+        afterState: input,
+        ip: ctx.ip,
+        requestId: ctx.requestId,
+      });
+      return { id: teamId, updated: true };
+    });
+  }
+
   private assertNoFieldEscalation(
     ctx: RequestContext,
     fields: readonly { entityKey: string; fieldKey: string; access: keyof typeof ACCESS_RANK }[],

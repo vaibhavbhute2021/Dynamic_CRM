@@ -16,6 +16,11 @@
     "typecheck": "npm run typecheck -w packages/shared-types && npm run typecheck -w packages/backend && npm run typecheck -w packages/frontend",
     "migrate": "npm run migrate -w packages/backend",
     "test": "npm run test -w packages/shared-types && npm run test -w packages/backend",
-    "test:isolation": "npm run test:isolation -w packages/backend"
+    "test:isolation": "npm run test:isolation -w packages/backend",
+    "test:e2e": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "playwright": "^1.66.1"
   }
 }

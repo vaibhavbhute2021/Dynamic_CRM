@@ -4,8 +4,11 @@ import { parseEnv } from "./config/env.js";
 import { assertNonPrivilegedDbRole } from "./db/boot-check.js";
 import { createRuntimePool } from "./db/pool.js";
 import { AppQueue } from "./jobs/queue.js";
+import { JwtService } from "./modules/auth/jwt.js";
+import { MonitoringService } from "./modules/monitoring/monitoring.service.js";
 import { ConsoleEmailNotifier } from "./modules/notifications/notifier.js";
 import { RbacCache } from "./modules/rbac/rbac-cache.js";
+import { attachRealtimeGateway } from "./realtime/gateway.js";
 import { NotifyListener } from "./realtime/notify-listener.js";
 
 async function bootstrap(): Promise<void> {
@@ -33,7 +36,23 @@ async function bootstrap(): Promise<void> {
   const queue = new AppQueue(env.DATABASE_URL, notifier);
   await queue.start();
 
-  const notifyListener = new NotifyListener(env.DIRECT_DATABASE_URL ?? env.DATABASE_URL, rbacCache);
+  const jwt = new JwtService(
+    env.JWT_ED25519_ACTIVE_KID,
+    env.JWT_ED25519_KEYS,
+    env.ACCESS_TOKEN_TTL_SECONDS,
+  );
+
+  let gateway: ReturnType<typeof attachRealtimeGateway> | undefined;
+  const notifyListener = new NotifyListener(
+    env.DIRECT_DATABASE_URL ?? env.DATABASE_URL,
+    rbacCache,
+    undefined,
+    (event) => {
+      if (event.tenantId) {
+        gateway?.emitTenant(event.tenantId, event.type ?? "event", { type: event.type });
+      }
+    },
+  );
   await notifyListener.start();
 
   const app = createApp({
@@ -42,9 +61,21 @@ async function bootstrap(): Promise<void> {
     notifier,
     queue,
     rbacCache,
+    jwt,
     isNotifyConnected: () => notifyListener.isConnected(),
   });
   const server = createServer(app);
+  gateway = attachRealtimeGateway({
+    server,
+    jwt,
+    corsOrigins: env.CORS_ORIGINS,
+  });
+
+  const monitoring = new MonitoringService(pool);
+  const scanner = setInterval(() => {
+    void monitoring.runHeartbeatScanner().catch(() => undefined);
+    void monitoring.runPullProbeScanner().catch(() => undefined);
+  }, 30_000);
 
   server.listen(env.PORT, () => {
     console.log(
@@ -66,7 +97,9 @@ async function bootstrap(): Promise<void> {
         msg: `Received ${signal}, shutting down`,
       }),
     );
+    clearInterval(scanner);
     server.close(async () => {
+      await gateway?.close();
       await notifyListener.stop();
       await queue.stop();
       await pool.end();

@@ -4,6 +4,7 @@ import { z } from "zod";
 import { requireContext } from "../../context/als.js";
 import { AppError } from "../../errors/app-error.js";
 import { createRateLimitMiddleware } from "../../middleware/rate-limit.js";
+import type { ApiKeysService } from "../api-keys/api-keys.service.js";
 import type { AuthService } from "./auth.service.js";
 import type { JwtService } from "./jwt.js";
 
@@ -75,6 +76,7 @@ export function createAuthRouter(deps: {
   authenticate: RequestHandler;
   refreshTtlSeconds: number;
   cookieSecure: boolean;
+  apiKeys?: ApiKeysService;
 }): Router {
   const router = Router();
   const loginLimiter = createRateLimitMiddleware({
@@ -257,6 +259,32 @@ export function createAuthRouter(deps: {
     }
   });
 
+  router.get("/me", deps.authenticate, async (_req, res, next) => {
+    try {
+      const ctx = requireContext();
+      res.status(200).json(await deps.authService.getMe(ctx));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch("/me", deps.authenticate, async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const body = z
+        .object({
+          fullName: z.string().min(1).max(200).optional(),
+          locale: z.string().min(2).max(16).optional(),
+          timezone: z.string().min(1).max(64).optional(),
+        })
+        .strict()
+        .parse(req.body);
+      res.status(200).json(await deps.authService.updateMe(ctx, body));
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.get("/sessions", deps.authenticate, async (_req, res, next) => {
     try {
       const ctx = requireContext();
@@ -273,6 +301,42 @@ export function createAuthRouter(deps: {
       const id = z.string().uuid().parse(req.params["id"]);
       await deps.authService.revokeSession(ctx, id);
       res.status(204).end();
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  const apiTokenSchema = z
+    .object({
+      name: z.string().min(1).max(120),
+      scopes: z.array(z.string().min(1)).min(1),
+    })
+    .strict();
+
+  router.get("/api-tokens", deps.authenticate, async (_req, res, next) => {
+    try {
+      if (!deps.apiKeys) throw new AppError(500, "INTERNAL", "API tokens unavailable");
+      res.status(200).json({ data: await deps.apiKeys.listPersonalTokens() });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post("/api-tokens", deps.authenticate, async (req, res, next) => {
+    try {
+      if (!deps.apiKeys) throw new AppError(500, "INTERNAL", "API tokens unavailable");
+      const body = apiTokenSchema.parse(req.body);
+      res.status(201).json(await deps.apiKeys.createPersonalToken(body.name, body.scopes));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete("/api-tokens/:id", deps.authenticate, async (req, res, next) => {
+    try {
+      if (!deps.apiKeys) throw new AppError(500, "INTERNAL", "API tokens unavailable");
+      const id = z.string().uuid().parse(req.params["id"]);
+      res.status(200).json(await deps.apiKeys.revokePersonalToken(id));
     } catch (err) {
       next(err);
     }

@@ -71,14 +71,122 @@ export function createOrdersBillingRouter(deps: {
   const router = Router();
   router.use(deps.authenticate);
   if (deps.moduleGuard) {
-    router.use(["/products", "/quotes", "/invoices"], deps.moduleGuard);
+    router.use(["/products", "/price-books", "/quotes", "/orders", "/invoices", "/procurement"], deps.moduleGuard);
   }
+
+  router.get("/quotes", authorize("quotes.read"), async (_req, res, next) => {
+    try {
+      const ctx = requireContext();
+      res.status(200).json({ data: await deps.service.listQuotes(ctx) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get("/orders", authorize("orders.read"), async (_req, res, next) => {
+    try {
+      const ctx = requireContext();
+      res.status(200).json({ data: await deps.service.listOrders(ctx) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get("/invoices", authorize("invoices.read"), async (_req, res, next) => {
+    try {
+      const ctx = requireContext();
+      res.status(200).json({ data: await deps.service.listInvoices(ctx) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get("/price-books", authorize("products.read"), async (_req, res, next) => {
+    try {
+      const ctx = requireContext();
+      res.status(200).json({ data: await deps.service.listPriceBooks(ctx) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post("/price-books", authorize("products.create"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const body = z
+        .object({
+          name: z.string().min(1).max(120),
+          currencyCode: z.string().regex(/^[A-Z]{3}$/),
+          isDefault: z.boolean().optional(),
+        })
+        .strict()
+        .parse(req.body);
+      res.status(201).json(await deps.service.createPriceBook(ctx, body));
+    } catch (err) {
+      next(err);
+    }
+  });
 
   router.get("/products", authorize("products.read"), async (_req, res, next) => {
     try {
       const ctx = requireContext();
       const data = await deps.service.listProducts(ctx);
       res.status(200).json({ data });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch("/products/:id", authorize("products.update"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const id = z.string().uuid().parse(req.params["id"]);
+      const body = createProductSchema.partial().strict().parse(req.body);
+      res.status(200).json(await deps.service.updateProduct(ctx, id, body));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get("/orders/:id/lines", authorize("orders.read"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const id = z.string().uuid().parse(req.params["id"]);
+      res.status(200).json({ data: await deps.service.listOrderLines(ctx, id) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch("/orders/:id", authorize("orders.update"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const id = z.string().uuid().parse(req.params["id"]);
+      const body = z.object({ statusKey: z.string().min(1).max(40) }).strict().parse(req.body);
+      res.status(200).json(await deps.service.updateOrder(ctx, id, body));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get("/procurement", authorize("orders.read"), async (_req, res, next) => {
+    try {
+      const ctx = requireContext();
+      res.status(200).json({ data: await deps.service.listProcurement(ctx) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch("/procurement/:id", authorize("orders.update"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const id = z.string().uuid().parse(req.params["id"]);
+      const body = z
+        .object({ procurementStatus: z.enum(["to_order", "ordered", "received", "deployed"]) })
+        .strict()
+        .parse(req.body);
+      res.status(200).json(await deps.service.updateProcurement(ctx, id, body.procurementStatus));
     } catch (err) {
       next(err);
     }
@@ -111,7 +219,7 @@ export function createOrdersBillingRouter(deps: {
       const ctx = requireContext();
       const id = z.string().uuid().parse(req.params["id"]);
       const result = await deps.service.convertQuoteToOrder(ctx, id);
-      res.status(200).json(result);
+      res.status(201).json(result);
     } catch (err) {
       next(err);
     }
@@ -134,7 +242,7 @@ export function createOrdersBillingRouter(deps: {
       const id = z.string().uuid().parse(req.params["id"]);
       const body = paymentSchema.parse(req.body);
       const result = await deps.service.recordInvoicePayment(ctx, id, body);
-      res.status(200).json(result);
+      res.status(201).json(result);
     } catch (err) {
       next(err);
     }

@@ -13,6 +13,8 @@ import { createRateLimitMiddleware } from "./middleware/rate-limit.js";
 import { requestIdMiddleware } from "./middleware/request-id.js";
 import { createApiKeysRouter } from "./modules/api-keys/api-keys.routes.js";
 import { ApiKeysService } from "./modules/api-keys/api-keys.service.js";
+import { createAttachmentsRouter } from "./modules/attachments/attachments.routes.js";
+import { AttachmentsService } from "./modules/attachments/attachments.service.js";
 import { createAuditRouter } from "./modules/audit/audit.routes.js";
 import { createAuthRouter } from "./modules/auth/auth.routes.js";
 import { AuthService } from "./modules/auth/auth.service.js";
@@ -21,12 +23,16 @@ import { createPublicBillingRouter, createTenantBillingRouter } from "./modules/
 import { BillingService } from "./modules/billing/billing.service.js";
 import { createCrmRouter, createPublicCrmRouter } from "./modules/crm/crm.routes.js";
 import { CrmService } from "./modules/crm/crm.service.js";
+import { createDashboardRouter } from "./modules/dashboard/dashboard.routes.js";
+import { DashboardService } from "./modules/dashboard/dashboard.service.js";
 import { SchemaCache } from "./modules/dynamic-engine/compiler.js";
 import { createDynamicEngineRouter } from "./modules/dynamic-engine/dynamic-engine.routes.js";
 import { DynamicEngineService } from "./modules/dynamic-engine/dynamic-engine.service.js";
 import { createImportExportRouter } from "./modules/import-export/import-export.routes.js";
 import { createInventoryRouter } from "./modules/inventory/inventory.routes.js";
 import { InventoryService } from "./modules/inventory/inventory.service.js";
+import { createIngestRouter, createMonitoringRouter } from "./modules/monitoring/monitoring.routes.js";
+import { MonitoringService } from "./modules/monitoring/monitoring.service.js";
 import { ConsoleEmailNotifier, type Notifier } from "./modules/notifications/notifier.js";
 import { createOrdersBillingRouter } from "./modules/orders-billing/orders-billing.routes.js";
 import { OrdersBillingService } from "./modules/orders-billing/orders-billing.service.js";
@@ -42,8 +48,11 @@ import { WorkflowService } from "./modules/workflows/workflow.service.js";
 import { RbacCache } from "./modules/rbac/rbac-cache.js";
 import { createRbacRouter } from "./modules/rbac/rbac.routes.js";
 import { RbacService } from "./modules/rbac/rbac.service.js";
+import { createReportsRouter } from "./modules/reports/reports.routes.js";
+import { ReportsService } from "./modules/reports/reports.service.js";
 import { createSavedViewsRouter } from "./modules/reports/saved-views.routes.js";
 import { createSearchRouter } from "./modules/search/search.routes.js";
+import { OPENAPI_DOCUMENT } from "./openapi.js";
 
 export interface AppDependencies {
   env: AppEnv;
@@ -92,10 +101,12 @@ export function createApp(deps: AppDependencies): Express {
     mfaEncryptionKey: mfaKey,
   });
 
+  const apiKeysService = new ApiKeysService(deps.pool);
   const authenticate = createAuthenticateMiddleware({
     pool: deps.pool,
     jwt,
     rbac: rbacService,
+    apiKeys: apiKeysService,
   });
 
   const defaultLimiter = createRateLimitMiddleware({
@@ -124,12 +135,14 @@ export function createApp(deps: AppDependencies): Express {
       credentials: true,
     }),
   );
+  const captureRawBody = (req: unknown, _res: unknown, buf: Buffer) => {
+    (req as { rawBody?: Buffer }).rawBody = buf;
+  };
+  app.use("/api/v1/ingest", express.json({ limit: "256kb", verify: captureRawBody }));
   app.use(
     express.json({
       limit: "64kb",
-      verify: (req, _res, buf) => {
-        (req as unknown as { rawBody?: Buffer }).rawBody = buf;
-      },
+      verify: captureRawBody,
     }),
   );
 
@@ -138,17 +151,7 @@ export function createApp(deps: AppDependencies): Express {
     res.status(200).json({ status: "ok" });
   });
   app.get("/api/v1/openapi.json", (_req, res) => {
-    res.json({
-      openapi: "3.1.0",
-      info: { title: "Dynamic CRM API", version: "1.1.0" },
-      paths: {
-        "/api/v1/customers": { get: { summary: "List customers" }, post: { summary: "Create customer" } },
-        "/api/v1/tickets": { get: { summary: "List tickets" }, post: { summary: "Create ticket" } },
-        "/api/v1/products": { get: { summary: "List products" }, post: { summary: "Create product" } },
-        "/api/v1/workflows": { get: { summary: "List workflow rules" }, post: { summary: "Create workflow rule" } },
-        "/api/v1/webhooks": { get: { summary: "List webhook endpoints" }, post: { summary: "Create webhook endpoint" } },
-      },
-    });
+    res.json(OPENAPI_DOCUMENT);
   });
 
   app.get("/readyz", async (_req, res, next) => {
@@ -166,6 +169,10 @@ export function createApp(deps: AppDependencies): Express {
   });
 
   app.use("/api/v1", defaultLimiter);
+
+  const monitoringService = new MonitoringService(deps.pool);
+  app.use("/api/v1", createIngestRouter({ pool: deps.pool, service: monitoringService }));
+
   app.use(
     "/api/v1/public",
     createPublicCrmRouter({
@@ -182,6 +189,7 @@ export function createApp(deps: AppDependencies): Express {
       authenticate,
       refreshTtlSeconds: deps.env.REFRESH_TOKEN_TTL_SECONDS,
       cookieSecure: deps.env.COOKIE_SECURE,
+      apiKeys: apiKeysService,
     }),
   );
   app.use(
@@ -246,7 +254,12 @@ export function createApp(deps: AppDependencies): Express {
       deps.env.ACCESS_TOKEN_TTL_SECONDS,
     );
   const platformService = new PlatformService(deps.pool, platformJwt, mfaKey);
-  const billingService = new BillingService(deps.pool, notifier, deps.env.RAZORPAY_WEBHOOK_SECRET);
+  const billingService = new BillingService(
+    deps.pool,
+    notifier,
+    deps.env.RAZORPAY_WEBHOOK_SECRET,
+    deps.env.STRIPE_WEBHOOK_SECRET,
+  );
 
   app.use("/public", createPublicBillingRouter({ service: billingService }));
   app.use("/platform/v1", createPlatformRouter({ platformJwt, service: platformService }));
@@ -277,8 +290,6 @@ export function createApp(deps: AppDependencies): Express {
     workflowService.evaluateTriggers(client, tenantId, event, entityType, entityId, record),
   );
   const webhookService = new WebhookService(deps.pool, mfaKey, deps.webhookPoster);
-  const apiKeysService = new ApiKeysService(deps.pool);
-
   app.use(
     "/api/v1",
     createServiceDeskRouter({
@@ -297,6 +308,28 @@ export function createApp(deps: AppDependencies): Express {
   );
   app.use("/api/v1", createWebhookRouter({ authenticate, service: webhookService }));
   app.use("/api/v1", createApiKeysRouter({ authenticate, service: apiKeysService }));
+
+  const attachmentsService = new AttachmentsService(deps.pool, "var/attachments");
+  const dashboardService = new DashboardService(deps.pool);
+  const reportsService = new ReportsService(deps.pool);
+  app.use("/api/v1", createAttachmentsRouter({ authenticate, service: attachmentsService }));
+  app.use("/api/v1", createDashboardRouter({ authenticate, service: dashboardService }));
+  app.use(
+    "/api/v1",
+    createReportsRouter({
+      authenticate,
+      moduleGuard: moduleGuard("automation_reporting"),
+      service: reportsService,
+    }),
+  );
+  app.use(
+    "/api/v1",
+    createMonitoringRouter({
+      authenticate,
+      moduleGuard: moduleGuard("monitoring"),
+      service: monitoringService,
+    }),
+  );
 
   app.use((_req, _res, next) => {
     next(new AppError(404, "NOT_FOUND", "Route not found"));

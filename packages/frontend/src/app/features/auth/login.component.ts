@@ -69,6 +69,9 @@ import { AuthApiService } from "../../core/auth/auth-api.service";
               Sign in
             </button>
           </form>
+          <a routerLink="/signup" class="mt-4 inline-block text-sm text-sky-700" i18n="@@auth.signupLink">
+            Create a workspace
+          </a>
         } @else {
           <form class="mt-5 space-y-4" [formGroup]="mfaForm" (ngSubmit)="submitMfa()">
             <div>

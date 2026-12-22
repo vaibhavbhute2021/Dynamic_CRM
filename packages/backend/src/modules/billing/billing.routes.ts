@@ -27,6 +27,15 @@ const razorpayWebhookSchema = z
   })
   .strict();
 
+const stripeWebhookSchema = z
+  .object({
+    eventId: z.string().min(1),
+    eventType: z.string().min(1),
+    gatewaySubscriptionId: z.string().min(1),
+    amountMinor: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+
 const supportGrantSchema = z
   .object({
     duration: z.enum(["1h", "4h", "24h"]),
@@ -65,6 +74,18 @@ export function createPublicBillingRouter(deps: { service: BillingService }): Ro
           req.header("x-razorpay-signature"),
           body,
         ),
+      );
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post("/webhooks/stripe", async (req, res, next) => {
+    try {
+      const rawBody = (req as unknown as { rawBody?: Buffer }).rawBody ?? JSON.stringify(req.body ?? {});
+      const body = stripeWebhookSchema.parse(req.body);
+      res.json(
+        await deps.service.handleStripeWebhook(rawBody, req.header("x-stripe-signature") ?? req.header("stripe-signature"), body),
       );
     } catch (err) {
       next(err);

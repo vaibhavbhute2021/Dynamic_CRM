@@ -3,6 +3,7 @@ import { Injectable, inject } from "@angular/core";
 import type { RbacScope } from "@dynamic-crm/shared-types";
 import { Observable, tap } from "rxjs";
 import { environment } from "../../../environments/environment";
+import { RealtimeStore } from "../realtime/realtime.store";
 import { PermissionStore } from "./permission.store";
 import { SessionStore } from "./session.store";
 
@@ -33,6 +34,7 @@ export class AuthApiService {
   private readonly http = inject(HttpClient);
   private readonly sessionStore = inject(SessionStore);
   private readonly permissionStore = inject(PermissionStore);
+  private readonly realtime = inject(RealtimeStore);
 
   login(email: string, password: string): Observable<LoginResponse> {
     return this.http
@@ -55,6 +57,7 @@ export class AuthApiService {
       tap(() => {
         this.sessionStore.clear();
         this.permissionStore.clear();
+        this.realtime.disconnect();
       }),
     );
   }
@@ -90,6 +93,7 @@ export class AuthApiService {
         customerId: res.user.customerId,
         accessToken: res.accessToken,
       });
+      this.realtime.connect(res.accessToken);
     }
   }
 }

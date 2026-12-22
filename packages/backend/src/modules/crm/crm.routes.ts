@@ -169,12 +169,141 @@ export function createCrmRouter(deps: {
     }
   });
 
+  router.patch("/customers/:id", authorize("customers.update"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const id = z.string().uuid().parse(req.params["id"]);
+      const body = createCustomerSchema.partial().strict().parse(req.body);
+      res.status(200).json(await deps.crmService.updateCustomer(ctx, id, body));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.delete("/customers/:id", authorize("customers.delete"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const id = z.string().uuid().parse(req.params["id"]);
+      res.status(200).json(await deps.crmService.deleteCustomer(ctx, id));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch("/customers/:id/contacts/:contactId", authorize("contacts.update"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const customerId = z.string().uuid().parse(req.params["id"]);
+      const contactId = z.string().uuid().parse(req.params["contactId"]);
+      const body = createContactSchema.partial().strict().parse(req.body);
+      res.status(200).json(await deps.crmService.updateContact(ctx, customerId, contactId, body));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get("/customers/:id/contacts", authorize("contacts.read"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const customerId = z.string().uuid().parse(req.params["id"]);
+      res.status(200).json({ data: await deps.crmService.listContacts(ctx, customerId) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get("/leads", authorize("leads.read"), async (_req, res, next) => {
+    try {
+      const ctx = requireContext();
+      res.status(200).json({ data: await deps.crmService.listLeads(ctx) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get("/opportunities", authorize("opportunities.read"), async (_req, res, next) => {
+    try {
+      const ctx = requireContext();
+      res.status(200).json({ data: await deps.crmService.listOpportunities(ctx) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post("/opportunities", authorize("opportunities.create"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const body = z
+        .object({
+          customerId: z.string().uuid(),
+          name: z.string().min(1).max(200),
+          statusKey: z.string().min(1).max(40).optional(),
+          amountMinor: z.number().int().min(0).nullable().optional(),
+          currencyCode: z.string().regex(/^[A-Z]{3}$/).optional(),
+          customAttributes: z.record(z.unknown()).optional(),
+        })
+        .strict()
+        .parse(req.body);
+      res.status(201).json(await deps.crmService.createOpportunity(ctx, body));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch("/opportunities/:id", authorize("opportunities.update"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const id = z.string().uuid().parse(req.params["id"]);
+      const body = z
+        .object({
+          name: z.string().min(1).max(200).optional(),
+          statusKey: z.string().min(1).max(40).optional(),
+          amountMinor: z.number().int().min(0).nullable().optional(),
+        })
+        .strict()
+        .parse(req.body);
+      res.status(200).json(await deps.crmService.updateOpportunity(ctx, id, body));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get("/activities", authorize("activities.read"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const entityType = typeof req.query["entityType"] === "string" ? req.query["entityType"] : undefined;
+      const entityId = typeof req.query["entityId"] === "string" ? req.query["entityId"] : undefined;
+      res.status(200).json({ data: await deps.crmService.listActivities(ctx, entityType, entityId) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.post("/activities", authorize("activities.create"), async (req, res, next) => {
     try {
       const ctx = requireContext();
       const body = createActivitySchema.parse(req.body);
       const created = await deps.crmService.createActivity(ctx, body);
       res.status(201).json(created);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.patch("/activities/:id", authorize("activities.update"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const id = z.string().uuid().parse(req.params["id"]);
+      const body = z
+        .object({
+          subject: z.string().min(1).max(200).optional(),
+          body: z.string().max(10000).nullable().optional(),
+          dueAt: z.string().datetime().nullable().optional(),
+          completedAt: z.string().datetime().nullable().optional(),
+        })
+        .strict()
+        .parse(req.body);
+      res.status(200).json(await deps.crmService.updateActivity(ctx, id, body));
     } catch (err) {
       next(err);
     }

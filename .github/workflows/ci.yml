@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: dynamic_crm
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgres://dynamic_crm_runtime:dev_runtime_change_me@localhost:5432/dynamic_crm
+      DATABASE_MIGRATION_URL: postgres://postgres:postgres@localhost:5432/dynamic_crm
+      DIRECT_DATABASE_URL: postgres://dynamic_crm_runtime:dev_runtime_change_me@localhost:5432/dynamic_crm
+      JWT_ED25519_ACTIVE_KID: ci-k1
+      CORS_ORIGINS: http://localhost:4200
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Generate CI JWT keys
+        run: |
+          node --input-type=module -e '
+            import { generateKeyPairSync } from "node:crypto";
+            import { appendFileSync } from "node:fs";
+            const kp = generateKeyPairSync("ed25519", {
+              publicKeyEncoding: { type: "spki", format: "pem" },
+              privateKeyEncoding: { type: "pkcs8", format: "pem" },
+            });
+            const plat = generateKeyPairSync("ed25519", {
+              publicKeyEncoding: { type: "spki", format: "pem" },
+              privateKeyEncoding: { type: "pkcs8", format: "pem" },
+            });
+            appendFileSync(process.env.GITHUB_ENV, `JWT_ED25519_KEYS=${JSON.stringify({ "ci-k1": kp })}\n`);
+            appendFileSync(process.env.GITHUB_ENV, `PLATFORM_JWT_ACTIVE_KID=plat-ci\n`);
+            appendFileSync(process.env.GITHUB_ENV, `PLATFORM_JWT_KEYS=${JSON.stringify({ "plat-ci": plat })}\n`);
+          '
+      - run: npm ci
+      - run: npm run migrate
+        env:
+          DATABASE_MIGRATION_URL: postgres://postgres:postgres@localhost:5432/dynamic_crm
+          DATABASE_URL: postgres://dynamic_crm_runtime:dev_runtime_change_me@localhost:5432/dynamic_crm
+      - run: npm run typecheck
+      - run: npm run build:backend
+      - run: npm test
+      - run: npm run test:isolation

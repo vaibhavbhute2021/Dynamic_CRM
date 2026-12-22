@@ -51,6 +51,7 @@ const envSchema = z.object({
     .transform((v) => v === "true"),
   MFA_ENCRYPTION_KEY: z.string().min(32).optional(),
   RAZORPAY_WEBHOOK_SECRET: z.string().min(1).default("dev-razorpay-webhook-secret"),
+  STRIPE_WEBHOOK_SECRET: z.string().min(1).default("dev-stripe-webhook-secret"),
   EMAIL_PROVIDER: z.enum(["console", "ses", "postmark", "resend"]).default("console"),
   EMAIL_FROM: z.string().email().default("noreply@example.com"),
 });

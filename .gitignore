@@ -10,3 +10,9 @@ coverage/
 !.env.example
 *.log
 .DS_Store
+var/
+.cursor/mcp.json
+.agents/mcp_config.json
+playwright-report/
+test-results/
+

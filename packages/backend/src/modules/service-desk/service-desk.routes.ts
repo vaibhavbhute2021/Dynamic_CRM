@@ -90,6 +90,20 @@ export function createServiceDeskRouter(deps: {
     }
   });
 
+  router.patch("/tickets/:id", authorize("tickets.update"), async (req, res, next) => {
+    try {
+      const body = z
+        .object({
+          statusKey: z.string().min(1).max(40),
+        })
+        .strict()
+        .parse(req.body);
+      res.json(await deps.service.updateTicketStatus(String(req.params.id), body.statusKey));
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.patch("/tickets/:id/status", authorize("tickets.update"), async (req, res, next) => {
     try {
       const body = updateStatusSchema.parse(req.body);

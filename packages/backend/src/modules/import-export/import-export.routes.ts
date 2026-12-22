@@ -141,6 +141,36 @@ export function createImportExportRouter(deps: {
     }
   });
 
+  router.get("/import-jobs/:id", authorize("customers.create"), async (req, res, next) => {
+    try {
+      const ctx = requireContext();
+      const id = z.string().uuid().parse(req.params["id"]);
+      const job = await withTenant(deps.pool, ctx.tenantId, async (client) => {
+        const { rows } = await client.query(
+          `SELECT id, entity_key, status, dry_run, total_rows, succeeded_rows, failed_rows, errors_json, created_at
+           FROM import_jobs WHERE tenant_id = $1 AND id = $2`,
+          [ctx.tenantId, id],
+        );
+        const row = rows[0];
+        if (!row) throw new AppError(404, "NOT_FOUND", "Import job not found");
+        return {
+          id: row.id,
+          entityKey: row.entity_key,
+          status: row.status,
+          dryRun: row.dry_run,
+          totalRows: row.total_rows,
+          succeededRows: row.succeeded_rows,
+          failedRows: row.failed_rows,
+          errors: row.errors_json,
+          createdAt: row.created_at,
+        };
+      });
+      res.status(200).json(job);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.post("/export-jobs", authorize("customers.export"), async (req, res, next) => {
     try {
       const ctx = requireContext();

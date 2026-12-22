@@ -744,70 +744,68 @@ export class InventoryService {
 
   async adjustStock(input: AdjustStockInput) {
     const ctx = requireContext();
+    if (!ctx.userId) {
+      throw new AppError(401, "UNAUTHENTICATED", "Authentication required");
+    }
     const deltaScaled = qtyToTenThousandths(input.qtyDelta);
     if (deltaScaled === 0n) {
       throw new AppError(400, "VALIDATION_ERROR", "Adjustment delta cannot be zero");
     }
 
     return withTenant(this.pool, ctx.tenantId, async (client) => {
-      const tenantRes = await client.query(`SELECT allow_negative_stock FROM tenants WHERE id = $1`, [ctx.tenantId]);
-      const allowNegative = Boolean(tenantRes.rows[0]?.allow_negative_stock);
+      return this.applyAdjustment(client, ctx.tenantId, ctx.userId!, ctx.ip, ctx.requestId, input);
+    });
+  }
 
-      const locRes = await client.query(
-        `SELECT id, warehouse_id FROM warehouse_locations WHERE tenant_id = $1 AND id = $2`,
-        [ctx.tenantId, input.locationId],
+  async createStockCount(input: {
+    warehouseId: string;
+    lines: Array<{ productId: string; locationId: string; countedQty: string }>;
+  }) {
+    const ctx = requireContext();
+    if (!ctx.userId) {
+      throw new AppError(401, "UNAUTHENTICATED", "Authentication required");
+    }
+    return withTenant(this.pool, ctx.tenantId, async (client) => {
+      const countRes = await client.query<{ id: string }>(
+        `INSERT INTO stock_counts (tenant_id, warehouse_id, status, created_by)
+         VALUES ($1, $2, 'posted', $3) RETURNING id`,
+        [ctx.tenantId, input.warehouseId, ctx.userId],
       );
-      const loc = locRes.rows[0];
-      if (!loc) {
-        throw new AppError(404, "NOT_FOUND", "Location not found");
+      const countId = countRes.rows[0]!.id;
+      for (const line of input.lines) {
+        const level = await client.query<{ on_hand: string }>(
+          `SELECT on_hand::text FROM stock_levels
+           WHERE tenant_id = $1 AND product_id = $2 AND location_id = $3`,
+          [ctx.tenantId, line.productId, line.locationId],
+        );
+        const onHand = qtyToTenThousandths(level.rows[0]?.on_hand ?? "0");
+        const counted = qtyToTenThousandths(line.countedQty);
+        const delta = counted - onHand;
+        if (delta !== 0n) {
+          await this.applyAdjustment(client, ctx.tenantId, ctx.userId!, ctx.ip, ctx.requestId, {
+            productId: line.productId,
+            locationId: line.locationId,
+            qtyDelta: tenThousandthsToDecimal(delta),
+            reasonNote: `Stock count ${countId}`,
+          });
+        }
       }
-
-      const level = await this.ensureAndLockStockLevel(client, ctx.tenantId, input.productId, loc.warehouse_id, loc.id);
-      const nextOnHand = qtyToTenThousandths(level.on_hand) + deltaScaled;
-      if (!allowNegative && nextOnHand < qtyToTenThousandths(level.reserved)) {
-        throw new AppError(409, "INSUFFICIENT_STOCK", "Adjustment would breach reserved stock");
-      }
-
-      const prodRes = await client.query(
-        `SELECT avg_cost_minor::text FROM products WHERE tenant_id = $1 AND id = $2`,
-        [ctx.tenantId, input.productId],
-      );
-      const avgCost = prodRes.rows[0]?.avg_cost_minor ?? "0";
-
-      const adjRes = await client.query(
-        `INSERT INTO stock_adjustments (tenant_id, product_id, location_id, qty_delta, reason_note, actor_user_id)
-         VALUES ($1, $2, $3, $4::numeric, $5, $6)
-         RETURNING id, product_id, location_id, qty_delta::text, reason_note, created_at`,
-        [ctx.tenantId, input.productId, loc.id, input.qtyDelta, input.reasonNote, ctx.userId],
-      );
-      const adjustment = adjRes.rows[0];
-
-      await client.query(
-        `UPDATE stock_levels SET on_hand = on_hand + $1::numeric WHERE tenant_id = $2 AND product_id = $3 AND location_id = $4`,
-        [input.qtyDelta, ctx.tenantId, input.productId, loc.id],
-      );
-
-      await client.query(
-        `INSERT INTO stock_movements (tenant_id, product_id, warehouse_id, location_id, qty_delta, unit_cost_minor, reason, source_entity, source_id, actor_user_id)
-         VALUES ($1, $2, $3, $4, $5::numeric, $6, 'adjustment', 'stock_adjustment', $7, $8)`,
-        [ctx.tenantId, input.productId, loc.warehouse_id, loc.id, input.qtyDelta, avgCost, adjustment.id, ctx.userId],
-      );
-
-      await this.evaluateLowStockAlert(client, ctx.tenantId, input.productId, loc.warehouse_id);
-
+      await client.query(`UPDATE stock_counts SET posted_at = now() WHERE tenant_id = $1 AND id = $2`, [
+        ctx.tenantId,
+        countId,
+      ]);
       await insertAuditLog(client, {
         tenantId: ctx.tenantId,
         actorUserId: ctx.userId,
-        action: "inventory.adjust",
-        entityType: "stock_adjustments",
-        entityId: adjustment.id,
+        action: "inventory.count",
+        entityType: "stock_counts",
+        entityId: countId,
         beforeState: null,
-        afterState: adjustment,
+        afterState: input,
         ip: ctx.ip ?? null,
         requestId: ctx.requestId,
       });
-
-      return adjustment;
+      return { id: countId, status: "posted" };
     });
   }
 
@@ -834,6 +832,78 @@ export class InventoryService {
         mismatches: res.rows,
       };
     });
+  }
+
+  private async applyAdjustment(
+    client: PoolClient,
+    tenantId: string,
+    userId: string,
+    ip: string,
+    requestId: string,
+    input: AdjustStockInput,
+  ) {
+    const deltaScaled = qtyToTenThousandths(input.qtyDelta);
+    if (deltaScaled === 0n) {
+      throw new AppError(400, "VALIDATION_ERROR", "Adjustment delta cannot be zero");
+    }
+    const tenantRes = await client.query(`SELECT allow_negative_stock FROM tenants WHERE id = $1`, [tenantId]);
+    const allowNegative = Boolean(tenantRes.rows[0]?.allow_negative_stock);
+
+    const locRes = await client.query(
+      `SELECT id, warehouse_id FROM warehouse_locations WHERE tenant_id = $1 AND id = $2`,
+      [tenantId, input.locationId],
+    );
+    const loc = locRes.rows[0];
+    if (!loc) {
+      throw new AppError(404, "NOT_FOUND", "Location not found");
+    }
+
+    const level = await this.ensureAndLockStockLevel(client, tenantId, input.productId, loc.warehouse_id, loc.id);
+    const nextOnHand = qtyToTenThousandths(level.on_hand) + deltaScaled;
+    if (!allowNegative && nextOnHand < qtyToTenThousandths(level.reserved)) {
+      throw new AppError(409, "INSUFFICIENT_STOCK", "Adjustment would breach reserved stock");
+    }
+
+    const prodRes = await client.query(
+      `SELECT avg_cost_minor::text FROM products WHERE tenant_id = $1 AND id = $2`,
+      [tenantId, input.productId],
+    );
+    const avgCost = prodRes.rows[0]?.avg_cost_minor ?? "0";
+
+    const adjRes = await client.query(
+      `INSERT INTO stock_adjustments (tenant_id, product_id, location_id, qty_delta, reason_note, actor_user_id)
+       VALUES ($1, $2, $3, $4::numeric, $5, $6)
+       RETURNING id, product_id, location_id, qty_delta::text, reason_note, created_at`,
+      [tenantId, input.productId, loc.id, input.qtyDelta, input.reasonNote, userId],
+    );
+    const adjustment = adjRes.rows[0];
+
+    await client.query(
+      `UPDATE stock_levels SET on_hand = on_hand + $1::numeric WHERE tenant_id = $2 AND product_id = $3 AND location_id = $4`,
+      [input.qtyDelta, tenantId, input.productId, loc.id],
+    );
+
+    await client.query(
+      `INSERT INTO stock_movements (tenant_id, product_id, warehouse_id, location_id, qty_delta, unit_cost_minor, reason, source_entity, source_id, actor_user_id)
+       VALUES ($1, $2, $3, $4, $5::numeric, $6, 'adjustment', 'stock_adjustment', $7, $8)`,
+      [tenantId, input.productId, loc.warehouse_id, loc.id, input.qtyDelta, avgCost, adjustment.id, userId],
+    );
+
+    await this.evaluateLowStockAlert(client, tenantId, input.productId, loc.warehouse_id);
+
+    await insertAuditLog(client, {
+      tenantId,
+      actorUserId: userId,
+      action: "inventory.adjust",
+      entityType: "stock_adjustments",
+      entityId: adjustment.id,
+      beforeState: null,
+      afterState: adjustment,
+      ip,
+      requestId,
+    });
+
+    return adjustment;
   }
 
   private async ensureAndLockStockLevel(

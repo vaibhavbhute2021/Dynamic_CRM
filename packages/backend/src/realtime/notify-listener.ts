@@ -23,6 +23,7 @@ export class NotifyListener {
     private readonly directDatabaseUrl: string,
     private readonly rbacCache: RbacCache,
     private readonly schemaCache?: SchemaCache,
+    private readonly onEvent?: (event: NotifyPayload) => void,
   ) {}
 
   isConnected(): boolean {
@@ -66,6 +67,7 @@ export class NotifyListener {
         if (event.type === "schema.invalidated" && event.tenantId) {
           this.schemaCache?.invalidate(event.tenantId, event.entityKey);
         }
+        this.onEvent?.(event);
       } catch {
         // ignore malformed notify payloads
       }
