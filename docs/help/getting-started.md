@@ -1,5 +1,7 @@
 # Getting started
 
+For a full company walkthrough with team examples, read [company-user-guide.md](company-user-guide.md).
+
 ## Sign in
 
 Open the workspace URL, enter your email and password, and complete MFA if your tenant requires it.
